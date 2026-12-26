@@ -27,9 +27,14 @@ static NSData *YMBGSilentWAV(void) {
         char fmt[4]; uint32_t fmtSize; uint16_t format; uint16_t channels;
         uint32_t rate; uint32_t byteRate; uint16_t blockAlign; uint16_t bits;
         char data[4]; uint32_t dataSize;
-    } header = { {'R','I','F','F'}, 36 + dataSize, {'W','A','V','E'},
-                 {'f','m','t',' '}, 16, 1, 1, sampleRate, sampleRate * 2, 2, 16,
-                 {'d','a','t','a'}, dataSize };
+    } header;
+    memset(&header, 0, sizeof(header));
+    memcpy(header.riff, "RIFF", 4); header.size = 36 + dataSize;
+    memcpy(header.wave, "WAVE", 4);
+    memcpy(header.fmt, "fmt ", 4); header.fmtSize = 16; header.format = 1;
+    header.channels = 1; header.rate = sampleRate; header.byteRate = sampleRate * 2;
+    header.blockAlign = 2; header.bits = 16;
+    memcpy(header.data, "data", 4); header.dataSize = dataSize;
     [wav appendBytes:&header length:sizeof(header)];
     [wav increaseLengthBy:dataSize]; // zero-filled = silence
     return wav;
