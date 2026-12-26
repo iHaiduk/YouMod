@@ -812,14 +812,16 @@ static void YMBMPresentSavedConfirmation(NSString *message) {
 // server list, so the entry point is a bookmark icon in the empty space
 // right of the name/handle, above the View channel button.
 //
-// The icon is an overlay on the controller's own view, positioned in
-// visual (window-like) coordinates from the View channel button's actual
-// on-screen rect. The previous version put it inside the collection view
-// in content coordinates derived from that button; on device that landed
-// it on top of the History videos, barely noticeable. Visual coordinates
-// have no content-inset/offset ambiguity: where we compute is where it
-// draws. When the header scrolls away the icon hides instead of floating
-// over the feed.
+// Placement is deliberately dumb and independent of the server content:
+// a fixed overlay on the profile controller's own view, right side, at
+// name height derived only from the safe area. Earlier versions anchored
+// to the "View channel" button / section models; on device that put the
+// icon over the History videos, then hid it entirely (anchor outside the
+// accepted zone, no window yet, scroll threshold). Here nothing about
+// the content can hide or move it: it shows whenever this is the profile
+// page and the header is at the top, travels up a little with the header
+// on scroll, then hides instead of floating over the feed. The icon is
+// always visible at the top; only the count badge depends on >0.
 @interface YTInnerTubeCollectionViewController (YMBookmarksBrowse)
 - (NSString *)browseID;
 @end
@@ -836,13 +838,17 @@ static BOOL YMBMIsProfileBrowseID(NSString *browseID) {
 }
 
 static UICollectionView *YMBMFindCollectionView(UIView *view) {
+    // The browse collection is the tallest one; a nested carousel or
+    // pager must not drive hide-on-scroll.
+    UICollectionView *best = nil;
     if ([view isKindOfClass:UICollectionView.class] && view.bounds.size.height > 200)
-        return (UICollectionView *)view;
+        best = (UICollectionView *)view;
     for (UIView *sub in view.subviews) {
         UICollectionView *found = YMBMFindCollectionView(sub);
-        if (found) return found;
+        if (found && (!best || found.bounds.size.height > best.bounds.size.height))
+            best = found;
     }
-    return nil;
+    return best;
 }
 
 @interface YMBookmarksProfileIcon : UIButton
@@ -852,8 +858,11 @@ static UICollectionView *YMBMFindCollectionView(UIView *view) {
 @implementation YMBookmarksProfileIcon
 - (void)ymRefreshCount {
     NSUInteger count = [YMBookmarks count];
-    self.badgeLabel.text = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : nil;
-    self.badgeLabel.hidden = count == 0;
+    NSString *badge = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : nil;
+    // Called from layout; only touch the label on change or layout loops.
+    if (badge != self.badgeLabel.text && ![self.badgeLabel.text isEqualToString:badge])
+        self.badgeLabel.text = badge;
+    if (self.badgeLabel.hidden != (count == 0)) self.badgeLabel.hidden = count == 0;
     self.accessibilityLabel = count > 0
         ? [NSString stringWithFormat:@"%@, %lu", YMBMLoc(@"BOOKMARKS", @"Bookmarks"), (unsigned long)count]
         : YMBMLoc(@"BOOKMARKS", @"Bookmarks");
@@ -864,54 +873,16 @@ static UICollectionView *YMBMFindCollectionView(UIView *view) {
 static const void *kYMBMProfileIconKey = &kYMBMProfileIconKey;
 static const void *kYMBMProfileObserverKey = &kYMBMProfileObserverKey;
 
-static BOOL YMBMIsViewChannelText(NSString *text) {
-    if (!text.length) return NO;
-    static NSSet<NSString *> *titles = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        titles = [NSSet setWithObjects:@"View channel", @"Переглянути канал",
-                  @"Посмотреть канал", @"Voir la chaîne", @"Kanal ansehen",
-                  @"Ver canal", @"Visualizza canale", @"チャンネルを表示",
-                  @"채널 보기", @"查看频道", @"Kanalı görüntüle", @"Zobacz kanał", nil];
-    });
-    return [titles containsObject:[text stringByTrimmingCharactersInSet:
-                                       NSCharacterSet.whitespaceAndNewlineCharacterSet]];
-}
-
-// The View channel button (or its label) in the header, or nil. Only a
-// match whose on-screen top is in the header zone counts: a reused cell
-// further down the page must never become the anchor.
-static UIView *YMBMFindViewChannelButton(UIView *view, UIView *root) {
-    NSString *text = nil;
-    if ([view isKindOfClass:UIButton.class])
-        text = [(UIButton *)view titleForState:UIControlStateNormal];
-    if (!text.length && [view isKindOfClass:UILabel.class]) text = ((UILabel *)view).text;
-    if (!text.length) text = view.accessibilityLabel;
-    if (YMBMIsViewChannelText(text) && view.window) {
-        // Climb to the button-sized container for a stable top edge.
-        UIView *anchor = view;
-        while (anchor.superview && anchor.superview != root &&
-               anchor.superview.bounds.size.height < 72)
-            anchor = anchor.superview;
-        CGFloat top = CGRectGetMinY([anchor convertRect:anchor.bounds toView:root]);
-        CGFloat safeTop = root.safeAreaInsets.top;
-        if (top > safeTop + 132 && top < safeTop + 460) return anchor;
-    }
-    for (UIView *sub in view.subviews) {
-        UIView *found = YMBMFindViewChannelButton(sub, root);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller, BOOL allowScan);
+static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller);
 
 // Repositions on scroll (header moves under the overlay) and when the
-// content resizes/loads. Scroll uses the cached anchor view, no tree walk.
+// content resizes/loads. No tree walk per frame beyond finding the
+// collection once.
 @interface YMBMProfileObserver : NSObject
 @property (nonatomic, weak) YTInnerTubeCollectionViewController *controller;
 @property (nonatomic, weak) UICollectionView *collection;
-@property (nonatomic, weak) UIView *anchorView;
+@property (nonatomic) CGFloat firstOffsetY;
+@property (nonatomic) CGFloat maxDeltaY;
 - (void)ymObserveCollection:(UICollectionView *)collection;
 @end
 @implementation YMBMProfileObserver
@@ -920,21 +891,15 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
     [self.collection removeObserver:self forKeyPath:@"contentOffset"];
     [self.collection removeObserver:self forKeyPath:@"contentSize"];
     self.collection = collection;
+    self.firstOffsetY = NAN;
+    self.maxDeltaY = 0;
+    if (!collection) return;
     [collection addObserver:self forKeyPath:@"contentOffset" options:0 context:NULL];
     [collection addObserver:self forKeyPath:@"contentSize" options:0 context:NULL];
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
-    if (!self.controller) return;
-    if ([keyPath isEqualToString:@"contentSize"]) {
-        // Keep a still-valid anchor: clearing it while the header is
-        // off-screen loses it until the next layout, and the icon
-        // would fall back to the fixed spot on return to the top.
-        YMBMPositionProfileIcon(self.controller, YES);
-    } else {
-        // Scroll: cached anchor only, never a tree walk per frame.
-        YMBMPositionProfileIcon(self.controller, NO);
-    }
+    if (self.controller) YMBMPositionProfileIcon(self.controller);
 }
 - (void)dealloc {
     [self.collection removeObserver:self forKeyPath:@"contentOffset"];
@@ -942,12 +907,12 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
 }
 @end
 
-static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller, BOOL allowScan) {
-    NSString *browseID = [controller respondsToSelector:@selector(browseID)] ? [controller browseID] : nil;
+static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller) {
     YMBookmarksProfileIcon *icon = objc_getAssociatedObject(controller, kYMBMProfileIconKey);
     if (!icon) return;
     UIView *root = controller.view;
-    if (!YMBMIsProfileBrowseID(browseID) || !root.window) {
+    NSString *browseID = [controller respondsToSelector:@selector(browseID)] ? [controller browseID] : nil;
+    if (!YMBMIsProfileBrowseID(browseID)) {
         icon.hidden = YES;
         return;
     }
@@ -959,66 +924,66 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     UICollectionView *collection = observer.collection;
-    if (!collection || !collection.window) {
+    if (!collection || collection.window != root.window) {
         collection = YMBMFindCollectionView(root);
-        if (collection) [observer ymObserveCollection:collection];
+        // Also unsubscribes a stale collection when none is found, so it
+        // cannot dealloc with KVO observers registered.
+        [observer ymObserveCollection:collection];
     }
-    CGFloat safeTop = root.safeAreaInsets.top;
-    // Anchor: the View channel button's on-screen top edge. Cached weakly;
-    // a stale/reused anchor (no window, or scrolled out of the header
-    // zone) is dropped and rescanned.
-    UIView *anchor = observer.anchorView;
-    CGFloat buttonTop = -1;
-    if (anchor && anchor.window && !anchor.hidden) {
-        CGFloat top = CGRectGetMinY([anchor convertRect:anchor.bounds toView:root]);
-        // No upper bound for a validated anchor: pull-down bounce
-        // legitimately pushes the header below the scan zone, and
-        // the icon should travel with it.
-        if (top > safeTop + 132) buttonTop = top;
-        else {
-            // Header scrolled away: hide rather than float over the
-            // top icons or the feed.
-            icon.hidden = YES;
-            return;
-        }
+    // How far the header has scrolled up from the very top (0 at rest,
+    // negative on pull-down bounce). No collection found: treat as top,
+    // the icon must still show. The inset formula alone can lie if the
+    // app applies insets without offsetting content, which would hide
+    // the icon at rest, so until the user has actually scrolled down
+    // once, cap it by the delta from the first observed offset (bounce
+    // returns to that delta, so it cannot poison the value). After a
+    // real scroll the formula governs alone.
+    CGFloat scrolled = 0;
+    if (collection) {
+        CGFloat offset = collection.contentOffset.y;
+        if (isnan(observer.firstOffsetY)) observer.firstOffsetY = offset;
+        CGFloat delta = offset - observer.firstOffsetY;
+        if (delta > observer.maxDeltaY) observer.maxDeltaY = delta;
+        scrolled = offset + collection.adjustedContentInset.top;
+        if (observer.maxDeltaY <= 16) scrolled = MIN(scrolled, delta);
     }
-    BOOL scrolledPastHeader = collection &&
-        collection.contentOffset.y > -collection.adjustedContentInset.top + 240;
-    if (buttonTop < 0 && allowScan && !scrolledPastHeader) {
-        anchor = YMBMFindViewChannelButton(root, root);
-        if (anchor) {
-            observer.anchorView = anchor;
-            buttonTop = CGRectGetMinY([anchor convertRect:anchor.bounds toView:root]);
-        }
+    BOOL shouldHide = scrolled > 16;
+    if (icon.hidden != shouldHide)
+        NSLog(@"[YouMod] bookmarks: profile icon %@ (browseID=%@ scrolled=%.0f)",
+              shouldHide ? @"hidden" : @"shown", browseID, scrolled);
+    if (shouldHide) {
+        icon.hidden = YES;
+        return;
     }
-    CGFloat iconY;
-    if (buttonTop > 0) {
-        // Right of the name/handle: the 48pt icon's centre sits 56pt
-        // above the View channel button, level with the name/handle
-        // block, clear of the button below and the top icons above.
-        iconY = buttonTop - 56 - 24;
-    } else {
-        // Anchor not found (unknown locale, header still loading):
-        // fixed spot at name height on the right. If the user has
-        // scrolled well past the header, stay hidden.
-        if (collection && collection.contentOffset.y > -collection.adjustedContentInset.top + 40) {
-            icon.hidden = YES;
-            return;
-        }
-        iconY = safeTop + 116;
-    }
+    // Right of the name/handle, above View channel: top pill ends around
+    // safeTop+64, the name/handle block sits roughly safeTop+70..140,
+    // View channel starts around safeTop+148. A 48pt icon at safeTop+80
+    // is level with the name, clear of both. It travels with the header
+    // for the first points of scroll, then hides (above).
+    // Fixed screen position, converted into root coordinates so the
+    // root view's own frame origin cannot shift it.
+    UIWindow *window = root.window;
+    CGFloat screenY = (window ? window.safeAreaInsets.top : root.safeAreaInsets.top)
+                      + 80 - MAX(-40, MIN(16, scrolled));
+    CGFloat screenX = (window ? window.bounds.size.width - window.safeAreaInsets.right
+                              : root.bounds.size.width - root.safeAreaInsets.right) - 16 - 48;
+    CGPoint rootOrigin = window ? [root convertPoint:CGPointZero toView:nil] : CGPointZero;
     if (icon.superview != root) [root addSubview:icon];
-    CGRect frame = CGRectMake(root.bounds.size.width - root.safeAreaInsets.right - 16 - 48, iconY, 48, 48);
+    CGRect frame = CGRectMake(screenX - rootOrigin.x, screenY - rootOrigin.y, 48, 48);
     if (!CGRectEqualToRect(icon.frame, frame)) icon.frame = frame;
+    icon.alpha = 1;
     icon.hidden = NO;
     if (root.subviews.lastObject != icon) [root bringSubviewToFront:icon];
 }
 
 static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controller) {
+    if (!controller.isViewLoaded) return;
     NSString *browseID = [controller respondsToSelector:@selector(browseID)] ? [controller browseID] : nil;
     YMBookmarksProfileIcon *icon = objc_getAssociatedObject(controller, kYMBMProfileIconKey);
     if (!YMBMIsProfileBrowseID(browseID)) {
         [icon removeFromSuperview];
+        YMBMProfileObserver *observer = objc_getAssociatedObject(controller, kYMBMProfileObserverKey);
+        [observer ymObserveCollection:nil];
         return;
     }
     if (!icon) {
@@ -1055,31 +1020,27 @@ static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controlle
         [icon addTarget:controller action:@selector(ymBookmarksProfileIconTapped:)
             forControlEvents:UIControlEventTouchUpInside];
         icon.translatesAutoresizingMaskIntoConstraints = YES;
-        icon.hidden = YES;
         [[NSNotificationCenter defaultCenter] addObserver:icon selector:@selector(ymRefreshCount)
                                                      name:kYMBMChanged object:nil];
         objc_setAssociatedObject(controller, kYMBMProfileIconKey, icon, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSLog(@"[YouMod] bookmarks: profile icon created (browseID=%@)", browseID);
     }
     [icon ymRefreshCount];
-    YMBMPositionProfileIcon(controller, YES);
+    YMBMPositionProfileIcon(controller);
 }
 
+// Ensure (not just reposition) on every lifecycle/layout/section event:
+// browseID may only become FElibrary after the view appears, and the
+// previous version created the icon only in viewWill/DidAppear, so a
+// late browseID meant no icon ever. Ensure is cheap once it exists.
 %hook YTInnerTubeCollectionViewController
 - (void)displaySections {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) {
-        YMBMProfileObserver *observer = objc_getAssociatedObject(self, kYMBMProfileObserverKey);
-        observer.anchorView = nil;
-        YMBMPositionProfileIcon(self, YES);
-    }
+    YMBMEnsureProfileIcon(self);
 }
 - (void)loadWithModel:(id)model {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) {
-        YMBMProfileObserver *observer = objc_getAssociatedObject(self, kYMBMProfileObserverKey);
-        observer.anchorView = nil;
-        YMBMPositionProfileIcon(self, YES);
-    }
+    YMBMEnsureProfileIcon(self);
 }
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
@@ -1092,14 +1053,13 @@ static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controlle
     for (NSNumber *delay in @[@0.5, @1.5]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (weakSelf) YMBMPositionProfileIcon(weakSelf, YES);
+            if (weakSelf) YMBMEnsureProfileIcon(weakSelf);
         });
     }
 }
 - (void)viewDidLayoutSubviews {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileIconKey))
-        YMBMPositionProfileIcon(self, YES);
+    YMBMEnsureProfileIcon(self);
 }
 %new
 - (void)ymBookmarksProfileIconTapped:(UIButton *)sender {
