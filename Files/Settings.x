@@ -247,6 +247,9 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
             YMToggle(YMLOC(@"DOWNLOAD_MANAGER"), YMLOC(@"DOWNLOAD_MANAGER_DESC"), DownloadManager),
             YMToggle(YMLOC(@"BACKGROUND_DOWNLOAD"), YMLOC(@"BACKGROUND_DOWNLOAD_DESC"), BackgroundDownload),
             [YMTextSegment(YMLOC(@"DOWNLOAD_FORMAT"), DownloadFormatMode, (@[YMLOC(@"DOWNLOAD_FORMAT_COMPATIBLE"), YMLOC(@"DOWNLOAD_FORMAT_MAXIMUM")]), 0) visibleWhenBoolKey:DownloadManager],
+            [YMAction(YMLOC(@"DOWNLOAD_STORAGE"), YMDownloadStorageSummary(), ^(UIViewController *vc) {
+                YouModSendToast(YMDownloadStorageSummary());
+            }) visibleWhenBoolKey:DownloadManager],
             [YMTextSegment(YMLOC(@"DOWNLOAD_BUTTON_POSITION"), DownloadButtonPosition, (@[YMLOC(@"UNDER_THE_PLAYER"), YMLOC(@"OVERLAY"), YMLOC(@"BOTH")]), 0) visibleWhenBoolKey:DownloadManager],
             YMToggle(YMLOC(@"ADD_SHORTS_DOWNLOAD"), YMLOC(@"ADD_SHORTS_DOWNLOAD_DESC"), AddDownloadToShorts),
             [YMToggle(YMLOC(@"HIDE_AUTO_DUBBED_DOWNLOADS"), YMLOC(@"HIDE_AUTO_DUBBED_DOWNLOADS_DESC"), HideAutoDubbedDownloads) visibleWhenAnyBoolKey:@[DownloadManager, AddDownloadToShorts]],

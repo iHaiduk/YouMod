@@ -1005,6 +1005,8 @@ extern BOOL YMDownloadQueuePaused(void);
 extern void YMDownloadQueueSetPaused(BOOL paused);
 extern void YMDownloadQueueCancel(NSString *videoID);
 extern void YMDownloadQueueRetry(NSString *videoID);
+// "Downloads: X · Free: Y" for the library, queue screen and settings.
+extern NSString *YMDownloadStorageSummary(void);
 extern NSUInteger YMPlayQueueCount(void);
 extern void YMPlayQueuePresent(UIViewController *presenter);
 

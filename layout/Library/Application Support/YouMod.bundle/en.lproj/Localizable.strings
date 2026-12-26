@@ -947,6 +947,10 @@
 "DOWNLOAD_FORMAT_COMPATIBLE" = "MP4 (plays immediately)";
 "DOWNLOAD_FORMAT_MAXIMUM" = "Maximum quality (MKV)";
 "DOWNLOAD_QUEUE_RESTORED" = "Download queue restored";
+"DOWNLOAD_STORAGE" = "Storage";
+"DOWNLOAD_STORAGE_SUMMARY" = "Downloads: %@ · Free: %@";
+"DOWNLOAD_STORAGE_UNKNOWN" = "unknown";
+"DOWNLOAD_NOT_ENOUGH_SPACE" = "Not enough free space: needs about %@ free (including merging), %@ available";
 
 "DUAL_CAPTIONS_CENTER" = "Center";
 "DUAL_CAPTIONS_BACKGROUND" = "Second row background";

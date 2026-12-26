@@ -2290,7 +2290,7 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
     NSArray<NSString *> *sorts = @[@"Newest", @"Oldest", @"Largest", @"Smallest", @"A-Z", @"Z-A"];
     id parentResponder = self.hostParentResponder ?: self;
     YTDefaultSheetController *sheet = [%c(YTDefaultSheetController) sheetControllerWithParentResponder:parentResponder];
-    [sheet addHeaderWithTitle:[YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_SORT_TITLE" fallback:@"Sort videos by"] subtitle:nil];
+    [sheet addHeaderWithTitle:[YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_SORT_TITLE" fallback:@"Sort videos by"] subtitle:YMDownloadStorageSummary()];
 
     __weak typeof(self) weakSelf = self;
     [sorts enumerateObjectsUsingBlock:^(NSString *sort, NSUInteger idx, BOOL *stop) {

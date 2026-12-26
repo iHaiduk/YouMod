@@ -8,6 +8,59 @@ static NSString *YMQLoc(NSString *key, NSString *fallback) {
     return (s.length == 0 || [s isEqualToString:key]) ? fallback : s;
 }
 
+#pragma mark - Storage
+
+static NSString *YMFormatBytes(unsigned long long bytes) {
+    NSByteCountFormatter *formatter = [NSByteCountFormatter new];
+    formatter.countStyle = NSByteCountFormatterCountStyleFile;
+    return [formatter stringFromByteCount:(long long)bytes];
+}
+
+// 0 = unknown (the check then never blocks a download).
+static unsigned long long YMFreeBytes(void) {
+    NSNumber *free = nil;
+    [YouModDownloadsDirectoryURL() getResourceValue:&free
+                                             forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+    return free ? free.unsignedLongLongValue : 0;
+}
+
+NSString *YMDownloadStorageSummary(void) {
+    // Settings rebuilds its rows often; a directory scan each time is waste.
+    static NSString *cached; static NSTimeInterval cachedAt;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (cached && now - cachedAt < 10) return cached;
+    unsigned long long library = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSURL *url in [fm contentsOfDirectoryAtURL:YouModDownloadsDirectoryURL()
+                         includingPropertiesForKeys:@[NSURLFileSizeKey, NSURLIsRegularFileKey]
+                                            options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+        NSNumber *isFile = nil, *size = nil;
+        [url getResourceValue:&isFile forKey:NSURLIsRegularFileKey error:nil];
+        if (!isFile.boolValue) continue;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+        library += size.unsignedLongLongValue;
+    }
+    NSString *format = YMQLoc(@"DOWNLOAD_STORAGE_SUMMARY", @"Downloads: %@ · Free: %@");
+    unsigned long long free = YMFreeBytes();
+    cached = [NSString stringWithFormat:format, YMFormatBytes(library),
+              free ? YMFormatBytes(free) : YMQLoc(@"DOWNLOAD_STORAGE_UNKNOWN", @"unknown")];
+    cachedAt = now;
+    return cached;
+}
+
+// Estimated bytes of the chosen tracks, 0 when any track's size is unknown.
+static unsigned long long YMEstimatedBytes(YMFormat *video, NSArray<YMFormat *> *audios) {
+    unsigned long long total = 0;
+    NSMutableArray<YMFormat *> *tracks = [NSMutableArray arrayWithArray:audios];
+    if (video) [tracks addObject:video];
+    for (YMFormat *f in tracks) {
+        if (f.contentLength > 0) total += (unsigned long long)f.contentLength;
+        else if (f.bitrate > 0 && f.durationMs > 0) total += (unsigned long long)f.bitrate * f.durationMs / 8000;
+        else return 0;
+    }
+    return total;
+}
+
 NSString * const YMDownloadQueueChangedNotification = @"YMDownloadQueueChanged";
 static NSString * const kYMQueueChanged = @"YMDownloadQueueChanged";
 static NSString * const kYMQueuePrefKey = @"YMDownloadQueueLastPreference";
@@ -316,6 +369,22 @@ static NSURL *YMBestThumbnail(id playerData) {
         [self finishJob:job success:NO error:YMQLoc(@"QUEUE_NO_FORMATS", @"No downloadable formats")];
         return;
     }
+    // Merging keeps the downloaded tracks and writes the output next to
+    // them, so peak usage is about twice the download size. Fail up front
+    // with a clear reason instead of dying mid-merge; unknown size or
+    // unknown free space never blocks the download.
+    unsigned long long estimated = YMEstimatedBytes(video, audios);
+    unsigned long long free = YMFreeBytes();
+    if (estimated > 0 && free > 0) {
+        unsigned long long needed = estimated * 2 + 64 * 1024 * 1024;
+        if (free < needed) {
+            NSString *format = YMQLoc(@"DOWNLOAD_NOT_ENOUGH_SPACE",
+                @"Not enough free space: needs about %@ free (including merging), %@ available");
+            [self finishJob:job success:NO
+                      error:[NSString stringWithFormat:format, YMFormatBytes(needed), YMFormatBytes(free)]];
+            return;
+        }
+    }
     NSString *fileName = job.title.length ? [NSString stringWithFormat:@"%@ [%@]", job.title, job.videoID] : job.videoID;
     job.stage = YMQLoc(@"QUEUE_DOWNLOADING", @"Downloading");
     [self changed];
@@ -570,6 +639,13 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     UIBarButtonItem *more = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:@[pause, clear]]];
     UIBarButtonItem *add = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addTapped)];
     self.navigationItem.rightBarButtonItems = @[more, add];
+    UILabel *footer = [UILabel new];
+    footer.text = YMDownloadStorageSummary();
+    footer.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    footer.textColor = UIColor.secondaryLabelColor;
+    footer.textAlignment = NSTextAlignmentCenter;
+    footer.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 36);
+    self.tableView.tableFooterView = footer;
     [self.tableView reloadData];
 }
 

@@ -945,6 +945,10 @@
 "DOWNLOAD_FORMAT_COMPATIBLE" = "MP4 (играет сразу)";
 "DOWNLOAD_FORMAT_MAXIMUM" = "Макс. качество (MKV)";
 "DOWNLOAD_QUEUE_RESTORED" = "Очередь загрузок восстановлена";
+"DOWNLOAD_STORAGE" = "Хранилище";
+"DOWNLOAD_STORAGE_SUMMARY" = "Скачанное: %@ · Свободно: %@";
+"DOWNLOAD_STORAGE_UNKNOWN" = "неизвестно";
+"DOWNLOAD_NOT_ENOUGH_SPACE" = "Недостаточно свободного места: нужно около %@ (с учётом склейки), доступно %@";
 
 "DUAL_CAPTIONS_CENTER" = "По центру";
 "DUAL_CAPTIONS_BACKGROUND" = "Фон второго ряда";
