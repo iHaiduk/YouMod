@@ -10,7 +10,15 @@
 @interface YMOriginalTitles : NSObject
 + (void)scanResponse:(NSData *)data;
 + (void)addCandidates:(NSDictionary<NSString *, NSSet<NSString *> *> *)found;
++ (void)applyDeArrowTitle:(NSString *)title forVideoID:(NSString *)videoID;
++ (void)refreshNodesForShown:(NSString *)shown;
 + (NSAttributedString *)replacementFor:(NSAttributedString *)text node:(id)node;
+@end
+
+// DeArrow titles (DeArrow.x); declared here so Headers.h stays untouched.
+// The branding request/cache is shared with DeArrow thumbnails.
+@interface YMDeArrow (YMDeArrowTitles)
++ (void)titleForVideoID:(NSString *)videoID completion:(void (^)(NSString *title))completion;
 @end
 
 #pragma mark - Response scanning
@@ -183,8 +191,14 @@ static NSString *ymDominantVideoID(NSData *data, NSSet<NSString *> *ids) {
 #pragma mark - Titles
 
 static dispatch_queue_t ymQueue;
+// All dictionaries/sets below are guarded by @synchronized (ymTranslations).
 static NSMutableDictionary<NSString *, NSString *> *ymTranslations;
 static NSMutableSet<NSString *> *ymAmbiguous;
+// Shown title -> trusted DeArrow title (DeArrow.x), with the same ambiguity
+// rule as ymTranslations: one shown string mapping to two different
+// replacements is dropped rather than guessed.
+static NSMutableDictionary<NSString *, NSString *> *ymDeArrowTitles;
+static NSMutableSet<NSString *> *ymDeArrowAmbiguous;
 static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *ymCandidates;
 static NSMutableDictionary<NSString *, NSArray<NSString *> *> *ymOriginals;
 static NSMutableSet<NSString *> *ymRequested;
@@ -245,10 +259,22 @@ static NSTimeInterval ymPausedUntil;
     dispatch_async(ymQueue, ^{
         [self setUp];
         for (NSString *videoID in found) {
-            BOOL fetch = NO, known = NO;
             @synchronized (ymTranslations) {
                 if (!ymCandidates[videoID]) ymCandidates[videoID] = [NSMutableSet set];
                 [ymCandidates[videoID] unionSet:found[videoID]];
+            }
+            // DeArrow title from the shared branding cache/request (DeArrow.x).
+            // Asked on every scan so candidates that arrive later (e.g. the
+            // watch-page title) still get mapped; a cache hit is cheap and
+            // applyDeArrowTitle: only refreshes nodes for new mappings.
+            if (IS_ENABLED(DeArrowEnabled)) {
+                [YMDeArrow titleForVideoID:videoID completion:^(NSString *title) {
+                    if (title) dispatch_async(ymQueue, ^{ [self applyDeArrowTitle:title forVideoID:videoID]; });
+                }];
+            }
+            if (!IS_ENABLED(NoTranslatedTitles)) continue;
+            BOOL fetch = NO, known = NO;
+            @synchronized (ymTranslations) {
                 known = ymOriginals[videoID] != nil;
                 if (!known && ![ymRequested containsObject:videoID] && NSDate.date.timeIntervalSince1970 >= ymPausedUntil) {
                     [ymRequested addObject:videoID];
@@ -294,7 +320,6 @@ static NSTimeInterval ymPausedUntil;
 }
 
 + (void)resolve:(NSString *)videoID {
-    NSArray<id> *nodes = nil;
     NSString *shown = nil;
     @synchronized (ymTranslations) {
         NSArray<NSString *> *original = ymOriginals[videoID];
@@ -316,6 +341,55 @@ static NSTimeInterval ymPausedUntil;
             return;
         }
         ymTranslations[shown] = title;
+    }
+    [self refreshNodesForShown:shown];
+}
+
+// Map the shown candidates for this video to its DeArrow title. Candidates
+// are accessibility-label prefixes that also appear as standalone text, i.e.
+// the shown (possibly translated) title; several variants (feed vs watch
+// page) can coexist and all are mapped. A candidate that is just a truncated
+// prefix of another candidate at a label separator is skipped: that is how
+// a channel name in "Channel - Title" would otherwise get replaced. The
+// ambiguity rule drops a shown string that would map to two different
+// DeArrow titles.
++ (void)applyDeArrowTitle:(NSString *)title forVideoID:(NSString *)videoID {
+    NSMutableArray<NSString *> *changed = [NSMutableArray array];
+    @synchronized (ymTranslations) {
+        NSSet<NSString *> *candidates = ymCandidates[videoID];
+        for (NSString *shown in candidates) {
+            if ([shown isEqualToString:title] || [ymDeArrowAmbiguous containsObject:shown]) continue;
+            BOOL truncated = NO;
+            for (NSString *other in candidates) {
+                if (other.length <= shown.length || ![other hasPrefix:shown]) continue;
+                NSString *rest = [other substringFromIndex:shown.length];
+                if ([rest hasPrefix:@", "] || [rest hasPrefix:@" - "] || [rest hasPrefix:@" – "] ||
+                    [rest hasPrefix:@" — "] || [rest hasPrefix:@"\n"]) { truncated = YES; break; }
+            }
+            if (truncated) continue;
+            NSString *existing = ymDeArrowTitles[shown];
+            if (existing) {
+                if (![existing isEqualToString:title]) {
+                    [ymDeArrowAmbiguous addObject:shown];
+                    [ymDeArrowTitles removeObjectForKey:shown];
+                }
+                continue;
+            }
+            ymDeArrowTitles[shown] = title;
+            [changed addObject:shown];
+        }
+    }
+    for (NSString *shown in changed) [self refreshNodesForShown:shown];
+}
+
+// Re-set waiting nodes so the ASTextNode hook re-runs replacementFor: with
+// the mapping that just arrived. A node may currently show the shown title
+// itself or, when NoTranslatedTitles resolved first, the original title.
++ (void)refreshNodesForShown:(NSString *)shown {
+    NSArray<id> *nodes;
+    NSString *original;
+    @synchronized (ymTranslations) {
+        original = ymTranslations[shown];
         NSMutableArray *waiting = [NSMutableArray array];
         for (id node in ymNodes) {
             if ([[ymNodes objectForKey:node] isEqualToString:shown]) [waiting addObject:node];
@@ -326,8 +400,13 @@ static NSTimeInterval ymPausedUntil;
     dispatch_async(dispatch_get_main_queue(), ^{
         for (ASTextNode *node in nodes) {
             NSAttributedString *current = node.attributedText;
-            if (![current.string isEqualToString:shown]) continue;
-            node.attributedText = current;
+            if (!current.length) continue;
+            if (![current.string isEqualToString:shown] && ![current.string isEqualToString:original]) continue;
+            // Re-setting the shown string (not the original currently on
+            // screen) lets replacementFor: pick by priority again.
+            node.attributedText = [current.string isEqualToString:shown]
+                ? current
+                : [[NSAttributedString alloc] initWithString:shown attributes:[current attributesAtIndex:0 effectiveRange:NULL]];
             for (id n = node; n; n = [n supernode]) {
                 [n invalidateCalculatedLayout];
                 [n setNeedsLayout];
@@ -336,18 +415,27 @@ static NSTimeInterval ymPausedUntil;
     });
 }
 
+// Priority when both features are on: DeArrow title over the original
+// (untranslated) title over the shown title. Each mapping only applies
+// while its own toggle is on, so turning DeArrowEnabled off restores the
+// original/shown title on the next text set.
 + (NSAttributedString *)replacementFor:(NSAttributedString *)text node:(id)node {
     NSString *string = text.string;
     if (string.length < 3 || string.length > 300) return text;
     @synchronized (ymTranslations) {
-        NSString *original = ymTranslations[string];
-        if (!original) {
+        BOOL deArrow = IS_ENABLED(DeArrowEnabled);
+        NSString *replacement = deArrow ? ymDeArrowTitles[string] : nil;
+        if (!replacement && IS_ENABLED(NoTranslatedTitles)) replacement = ymTranslations[string];
+        if (!replacement) {
             [ymNodes setObject:[string copy] forKey:node];
             return text;
         }
-        [ymNodes removeObjectForKey:node];
+        // An original-title replacement stays registered while DeArrow is on
+        // so a DeArrow title arriving later can still upgrade this node.
+        if (deArrow && !ymDeArrowTitles[string]) [ymNodes setObject:[string copy] forKey:node];
+        else [ymNodes removeObjectForKey:node];
         NSMutableAttributedString *replaced = [text mutableCopy];
-        [replaced replaceCharactersInRange:NSMakeRange(0, string.length) withString:original];
+        [replaced replaceCharactersInRange:NSMakeRange(0, string.length) withString:replacement];
         return replaced;
     }
 }
@@ -360,7 +448,8 @@ static NSTimeInterval ymPausedUntil;
 
 %hook GPBMessage
 - (id)initWithData:(NSData *)data extensionRegistry:(id)registry error:(NSError **)error {
-    if (IS_ENABLED(NoTranslatedTitles) && data.length > 2048 && [NSStringFromClass(object_getClass(self)) hasSuffix:@"Response"]) {
+    // The scan maps shown titles to videoIDs, which DeArrow titles need too.
+    if ((IS_ENABLED(NoTranslatedTitles) || IS_ENABLED(DeArrowEnabled)) && data.length > 2048 && [NSStringFromClass(object_getClass(self)) hasSuffix:@"Response"]) {
         [YMOriginalTitles scanResponse:[data copy]];
     }
     return %orig;
@@ -369,7 +458,7 @@ static NSTimeInterval ymPausedUntil;
 
 %hook ASTextNode
 - (void)setAttributedText:(NSAttributedString *)text {
-    %orig(text && IS_ENABLED(NoTranslatedTitles) ? [YMOriginalTitles replacementFor:text node:self] : text);
+    %orig(text && (IS_ENABLED(NoTranslatedTitles) || IS_ENABLED(DeArrowEnabled)) ? [YMOriginalTitles replacementFor:text node:self] : text);
 }
 %end
 
@@ -379,6 +468,8 @@ static NSTimeInterval ymPausedUntil;
     ymQueue = dispatch_queue_create("youmod.originaltitles", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     ymTranslations = [NSMutableDictionary dictionary];
     ymAmbiguous = [NSMutableSet set];
+    ymDeArrowTitles = [NSMutableDictionary dictionary];
+    ymDeArrowAmbiguous = [NSMutableSet set];
     ymCandidates = [NSMutableDictionary dictionary];
     ymOriginals = [NSMutableDictionary dictionary];
     ymRequested = [NSMutableSet set];

@@ -1,6 +1,6 @@
 #import "Headers.h"
 
-// DeArrow thumbnail replacement (https://dearrow.ajay.app)
+// DeArrow thumbnail and title replacement (https://dearrow.ajay.app)
 // API docs: https://wiki.sponsor.ajay.app/w/API_Docs/DeArrow
 //
 // The ELMImageNode hooks let %orig load YouTube's thumbnail first, then we look
@@ -8,6 +8,12 @@
 // Replacement choice: trusted community thumbnail (locked = true or votes >= 0),
 // else a random-time screenshot (randomTime * videoDuration) when the duration
 // is known, else YouTube's thumbnail stays as-is.
+//
+// Titles come from the same branding response and the same cache entry, so a
+// video costs one branding request total: OriginalTitles.x knows which shown
+// string belongs to which videoID and asks +titleForVideoID:completion: here.
+// Turning DeArrowEnabled off brings the original title back (on the next
+// cell reuse / text set; already-replaced nodes are not rewritten in place).
 
 @interface YMDeArrow ()
 + (NSString *)cachePath;
@@ -15,15 +21,25 @@
 + (void)scheduleCacheSave;
 + (NSDictionary *)cachedEntryForVideoID:(NSString *)videoID;
 + (NSNumber *)pickTimeFromBranding:(NSDictionary *)json;
-+ (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSNumber *time))completion;
++ (NSString *)pickTitleFromBranding:(NSDictionary *)json;
++ (void)titleForVideoID:(NSString *)videoID completion:(void (^)(NSString *title))completion;
++ (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSDictionary *entry))completion;
 + (void)loadImageForVideoID:(NSString *)videoID time:(double)time node:(ELMImageNode *)node;
 + (void)applyImage:(UIImage *)image toNode:(ELMImageNode *)node videoID:(NSString *)videoID;
 @end
 
-// videoID -> @{ @"time": NSNumber } for a DeArrow frame, or @{} (no @"time") = keep YouTube's.
+// videoID -> @{ @"time": NSNumber, @"title": NSString, @"expires": NSNumber }.
+// No @"time" = keep YouTube's thumbnail, @"" title = no trusted DeArrow title.
+// Entries cached before titles existed have no @"title" key at all: they still
+// serve the thumbnail, but are refetched once so the title gets filled in.
 static NSMutableDictionary<NSString *, NSDictionary *> *ymDeArrowCache = nil;
 static NSCache<NSString *, UIImage *> *ymDeArrowImages = nil;
 static BOOL ymDeArrowCacheLoaded = NO;
+// videoID -> completions waiting on the one in-flight branding request.
+static NSMutableDictionary<NSString *, NSMutableArray *> *ymDeArrowInFlight = nil;
+// No branding requests until this time after a 429 (or 5xx); cached data and
+// the original thumbnail/title are used meanwhile.
+static NSTimeInterval ymDeArrowPausedUntil = 0;
 
 // Marks which video a node is currently displaying so late results are dropped
 // after cell reuse.
@@ -51,11 +67,32 @@ static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
     if (entry) {
         NSNumber *time = entry[@"time"];
         if (time) [self loadImageForVideoID:videoID time:time.doubleValue node:node];
-        return;
+        if (entry[@"title"]) return;
+        // Legacy entry without a title: fall through to one refetch that
+        // fills it in; the thumbnail above is already handled.
     }
 
-    [self fetchBrandingForVideoID:videoID completion:^(NSNumber *time) {
-        if (time) [self loadImageForVideoID:videoID time:time.doubleValue node:node];
+    [self fetchBrandingForVideoID:videoID completion:^(NSDictionary *fetched) {
+        NSNumber *time = fetched[@"time"];
+        // Skip reloading the frame a legacy entry already provided.
+        if (time && ![time isEqual:entry[@"time"]]) {
+            [self loadImageForVideoID:videoID time:time.doubleValue node:node];
+        }
+    }];
+}
+
+// Trusted DeArrow title for the video, or nil to keep the shown title.
+// Completion may run on any queue (synchronously on a cache hit).
++ (void)titleForVideoID:(NSString *)videoID completion:(void (^)(NSString *title))completion {
+    NSDictionary *entry = [self cachedEntryForVideoID:videoID];
+    if (entry[@"title"]) {
+        NSString *title = entry[@"title"];
+        if (completion) completion(title.length ? title : nil);
+        return;
+    }
+    [self fetchBrandingForVideoID:videoID completion:^(NSDictionary *fetched) {
+        NSString *title = fetched[@"title"];
+        if (completion) completion(title.length ? title : nil);
     }];
 }
 
@@ -135,35 +172,94 @@ static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
     return nil;
 }
 
-+ (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSNumber *time))completion {
+// Returns the trusted community title, or nil to keep the shown title.
+// Same trust rule as thumbnails: locked = true or votes >= 0, and
+// original = true entries are "the original is fine" votes, not replacements.
++ (NSString *)pickTitleFromBranding:(NSDictionary *)json {
+    NSArray *titles = [json[@"titles"] isKindOfClass:[NSArray class]] ? json[@"titles"] : nil;
+    for (NSDictionary *candidate in titles) {
+        if (![candidate isKindOfClass:[NSDictionary class]]) continue;
+        if (![candidate[@"locked"] boolValue] && [candidate[@"votes"] integerValue] < 0) continue;
+        if ([candidate[@"original"] boolValue]) continue;
+        NSString *title = candidate[@"title"];
+        if (![title isKindOfClass:[NSString class]]) continue;
+        // Submitters mark words whose casing must be kept with a leading ">"
+        // (">iPhone"); that marker is formatting, not part of the title.
+        static NSRegularExpression *keepCase;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            keepCase = [NSRegularExpression regularExpressionWithPattern:@"(^|[\\s(\\[\"'])>(?=\\S)" options:0 error:nil];
+        });
+        title = [keepCase stringByReplacingMatchesInString:title options:0 range:NSMakeRange(0, title.length) withTemplate:@"$1"];
+        title = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (title.length && title.length <= 300) return title;
+    }
+    return nil;
+}
+
+// One branding request per video at a time, shared by the thumbnail and
+// title paths; concurrent callers queue on the in-flight request.
++ (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSDictionary *entry))completion {
+    BOOL paused = NO;
+    @synchronized (ymDeArrowCache) {
+        paused = NSDate.date.timeIntervalSince1970 < ymDeArrowPausedUntil;
+        if (!paused) {
+            NSMutableArray *waiting = ymDeArrowInFlight[videoID];
+            if (waiting) {
+                if (completion) [waiting addObject:[completion copy]];
+                return;
+            }
+            ymDeArrowInFlight[videoID] = completion ? [NSMutableArray arrayWithObject:[completion copy]] : [NSMutableArray array];
+        }
+    }
+    if (paused) {
+        if (completion) completion(nil);
+        return;
+    }
     NSString *urlStr = [NSString stringWithFormat:@"https://sponsor.ajay.app/api/branding?videoID=%@", videoID];
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:urlStr] completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSDictionary *entry = nil;
-        NSTimeInterval expires = NSDate.date.timeIntervalSince1970;
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
         if (!error) {
-            NSInteger statusCode = ((NSHTTPURLResponse *)response).statusCode;
-            if (statusCode == 200) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            if (http.statusCode == 200) {
                 NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
                 if ([json isKindOfClass:[NSDictionary class]]) {
                     NSNumber *time = [self pickTimeFromBranding:json];
-                    if (time) entry = @{ @"time": time, @"expires": @(expires + 7 * 24 * 3600) };
+                    NSString *title = [self pickTitleFromBranding:json];
+                    NSMutableDictionary *picked = [NSMutableDictionary dictionary];
+                    if (time) picked[@"time"] = time;
+                    picked[@"title"] = title ?: @"";
                     // Negative result: shorter TTL so new submissions get picked up.
-                    else entry = @{ @"expires": @(expires + 24 * 3600) };
+                    picked[@"expires"] = @(now + ((time || title) ? 7 * 24 * 3600 : 24 * 3600));
+                    entry = picked;
                 }
-            } else if (statusCode == 404) {
+            } else if (http.statusCode == 404) {
                 // No branding exists for this video at all.
-                entry = @{ @"expires": @(expires + 24 * 3600) };
+                entry = @{ @"title": @"", @"expires": @(now + 24 * 3600) };
+            } else if (http.statusCode == 429 || http.statusCode >= 500) {
+                // Back off instead of retrying into the limit; failures are
+                // not cached, so the lookup retries after the pause.
+                NSTimeInterval pause = http.statusCode == 429 ? 60 : 30;
+                NSString *retryAfter = http.allHeaderFields[@"Retry-After"];
+                if ([retryAfter isKindOfClass:[NSString class]] && retryAfter.doubleValue > 0) {
+                    pause = MIN(retryAfter.doubleValue, 600);
+                }
+                @synchronized (ymDeArrowCache) {
+                    ymDeArrowPausedUntil = MAX(ymDeArrowPausedUntil, now + pause);
+                }
             }
             // Other failures are not cached so the lookup retries later.
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (entry) {
-                @synchronized (ymDeArrowCache) {
-                    ymDeArrowCache[videoID] = entry;
-                }
-                [self scheduleCacheSave];
+            NSArray *waiting;
+            @synchronized (ymDeArrowCache) {
+                if (entry) ymDeArrowCache[videoID] = entry;
+                waiting = ymDeArrowInFlight[videoID];
+                [ymDeArrowInFlight removeObjectForKey:videoID];
             }
-            if (completion) completion(entry[@"time"]);
+            if (entry) [self scheduleCacheSave];
+            for (void (^waiter)(NSDictionary *) in waiting) waiter(entry);
         });
     }];
     [task resume];
@@ -222,6 +318,7 @@ static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
 
 %ctor {
     ymDeArrowCache = [NSMutableDictionary dictionary];
+    ymDeArrowInFlight = [NSMutableDictionary dictionary];
     // No countLimit: NSCache still evicts automatically under memory pressure.
     ymDeArrowImages = [NSCache new];
 }
