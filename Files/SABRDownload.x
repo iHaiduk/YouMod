@@ -80,8 +80,10 @@ static const uint64_t kSABRInitFormatId     = 2; // FormatId { itag, lastModifie
 static const uint64_t kSABRInitEndTimeMs    = 3; // total duration ms
 static const uint64_t kSABRInitEndSegment   = 4; // last segment index
 
-// Cap on request round-trips per download (safety backstop, never hit in practice).
-static const int kSABRMaxRequests = 400;
+// Cap on consecutive request round-trips WITHOUT segment progress.
+// A total cap breaks long videos: 400 rounds is a few minutes of segments,
+// and retrying into the same cap never finishes. Progress resets this.
+static const int kSABRMaxRequestsWithoutProgress = 400;
 // Bail after this many consecutive rounds with no new media (a run of
 // policy-only rounds means the download is genuinely stuck).
 static const int kSABRMaxEmptyRounds = 4;
@@ -643,8 +645,13 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
     }];
     if (![req valueForHTTPHeaderField:@"Content-Type"]) [req setValue:@"application/x-protobuf" forHTTPHeaderField:@"Content-Type"];
     NSURLSession *s = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
-    [[s dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    // Download to a file and memory-map it: with parallel rounds, whole
+    // responses as heap NSData copies are what ran the device out of memory.
+    [[s downloadTaskWithRequest:req completionHandler:^(NSURL *location, NSURLResponse *resp, NSError *err) {
+        NSData *data = location ? [NSData dataWithContentsOfMappedFile:location.path] : nil;
         completion(data, [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil, err);
+        if (location) [[NSFileManager defaultManager] removeItemAtURL:location error:nil];
+        [s finishTasksAndInvalidate];
     }] resume];
 }
 
@@ -922,6 +929,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         for (YMSABRTrack *t in trackList) tracks[@(t.format.itag)] = t;
 
         __block int requestCount = 0;
+        __block int requestsWithoutProgress = 0;
         __block int emptyRounds = 0;   // consecutive rounds with no new media (SABR may send policy-only rounds)
         __block int reloadCount = 0;
         __block BOOL finished = NO;
@@ -945,7 +953,11 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         void (^callRound)(void) = ^{
             id r = box.firstObject;
             if (!r || r == [NSNull null] || finished) return;
-            while (inFlight < streams && !gSABRCancel)
+            unsigned long long pending = 0;
+            for (YMSABRTrack *t in trackList) pending += t.pendingBytes;
+            // Bound out-of-order segment memory: pause launching while
+            // more than ~32 MB is waiting for a gap to fill.
+            while (inFlight < streams && !gSABRCancel && (inFlight == 0 || pending < 32 * 1024 * 1024))
                 ((void (^)(uint64_t))r)((uint64_t)inFlight * lastRoundMs);
             if (gSABRCancel && inFlight == 0) ((void (^)(uint64_t))r)(0);
         };
@@ -993,7 +1005,14 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         void (^fail)(NSString *) = ^(NSString *why) { if (!resync(why)) finish(why); };
         void (^round)(uint64_t) = ^(uint64_t driveOffsetMs) {
             if (gSABRCancel) { finish(@"cancelled"); return; }
-            if (requestCount++ >= kSABRMaxRequests * MAX(streams, 1)) { finish(@"exceeded request cap"); return; }
+            requestCount++;
+            if (++requestsWithoutProgress > kSABRMaxRequestsWithoutProgress) {
+                // Session refresh + resume from current seq, not a dead fail.
+                requestsWithoutProgress = 0;
+                if (streams > 1) streams = MAX(streams / 2, 1);
+                if (!resync(@"request cap without progress")) finish(@"Request limit reached without progress; Retry continues from where it stopped");
+                return;
+            }
             inFlight++;
 
             // Each requested format stays in #16/#17 for the whole session; a
@@ -1094,6 +1113,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                         fail([NSString stringWithFormat:@"YouTube requires stream authorization (status %llu)", ss.protectionStatus]); return;
                     }
                     emptyRounds = advanced ? 0 : (emptyRounds + 1);
+                    if (advanced) requestsWithoutProgress = 0;
                     if (advanced) {
                         resyncs = 0;
                         if (mainTrack.roundDurationMs > 0) lastRoundMs = mainTrack.roundDurationMs;
