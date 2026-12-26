@@ -882,8 +882,8 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
     YMQueueJob *job = m.jobs[source.row];
     // Destination row -> nearest queued slot -> queued index.
-    NSUInteger queuedIndex = 0, bestDistance = NSUIntegerMax;
-    NSUInteger seen = 0;
+    __block NSUInteger queuedIndex = 0, bestDistance = NSUIntegerMax;
+    __block NSUInteger seen = 0;
     [m.jobs enumerateObjectsUsingBlock:^(YMQueueJob *j, NSUInteger i, BOOL *stop) {
         if (j.state != YMQueueStateQueued) return;
         NSUInteger distance = i > (NSUInteger)destination.row ? i - destination.row : destination.row - i;
