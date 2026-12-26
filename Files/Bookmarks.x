@@ -857,6 +857,7 @@ static UICollectionView *YMBMFindCollectionView(UIView *view) {
 
 static const void *kYMBMProfileIconKey = &kYMBMProfileIconKey;
 static const void *kYMBMProfileObserverKey = &kYMBMProfileObserverKey;
+static const void *kYMBMProfileAnchorYKey = &kYMBMProfileAnchorYKey;
 
 // Top edge of the "View channel" button in collection content
 // coordinates, or -1. The icon sits right above it, level with the
@@ -886,11 +887,12 @@ static CGFloat YMBMViewChannelButtonTopY(UIView *view, UICollectionView *collect
             anchor = anchor.superview;
         return CGRectGetMinY([anchor convertRect:anchor.bounds toView:collection]);
     }
+    CGFloat best = -1;
     for (UIView *sub in view.subviews) {
         CGFloat found = YMBMViewChannelButtonTopY(sub, collection);
-        if (found >= 0) return found;
+        if (found >= 0 && (best < 0 || found < best)) best = found;
     }
-    return -1;
+    return best;
 }
 
 static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller);
@@ -913,7 +915,17 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
-    if (self.controller) YMBMPositionProfileIcon(self.controller);
+    if (!self.controller) return;
+    if ([keyPath isEqualToString:@"contentOffset"]) {
+        // Scroll: no tree walk, just keep hit-testing on top.
+        UIView *icon = objc_getAssociatedObject(self.controller, kYMBMProfileIconKey);
+        if (icon && self.collection.subviews.lastObject != icon)
+            [self.collection bringSubviewToFront:icon];
+        return;
+    }
+    objc_setAssociatedObject(self.controller, kYMBMProfileAnchorYKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    YMBMPositionProfileIcon(self.controller);
 }
 - (void)dealloc {
     [self.collection removeObserver:self forKeyPath:@"contentOffset"];
@@ -942,11 +954,25 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     [observer ymObserveCollection:collection];
-    CGFloat buttonTopY = YMBMViewChannelButtonTopY(collection, collection);
+    NSNumber *cachedY = objc_getAssociatedObject(controller, kYMBMProfileAnchorYKey);
+    CGFloat buttonTopY = cachedY ? cachedY.doubleValue
+                                 : YMBMViewChannelButtonTopY(collection, collection);
+    // A match far down the page is some other channel button, not the
+    // account header; ignore it.
+    if (buttonTopY > 480) buttonTopY = -1;
+    if (buttonTopY >= 56 && !cachedY)
+        objc_setAssociatedObject(controller, kYMBMProfileAnchorYKey, @(buttonTopY),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (buttonTopY < 56) {
-        // Header not loaded yet; viewDidAppear retries after a delay.
-        icon.hidden = YES;
-        return;
+        // Header not loaded yet, or the View channel title is in a
+        // locale we don't list: fall back to the name row height in
+        // content coordinates once sections exist, so the icon still
+        // appears on the right instead of never.
+        if (collection.numberOfSections == 0) {
+            icon.hidden = YES;
+            return;
+        }
+        buttonTopY = 168;
     }
     if (icon.superview != collection) [collection addSubview:icon];
     // Right side, level with the name/handle, just above View channel.
@@ -961,11 +987,19 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
 %hook YTInnerTubeCollectionViewController
 - (void)displaySections {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) YMBMPositionProfileIcon(self);
+    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) {
+        objc_setAssociatedObject(self, kYMBMProfileAnchorYKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        YMBMPositionProfileIcon(self);
+    }
 }
 - (void)loadWithModel:(id)model {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) YMBMPositionProfileIcon(self);
+    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) {
+        objc_setAssociatedObject(self, kYMBMProfileAnchorYKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        YMBMPositionProfileIcon(self);
+    }
 }
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
