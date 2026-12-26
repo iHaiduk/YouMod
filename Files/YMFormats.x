@@ -270,9 +270,11 @@ NSArray<YMFormat *> *YMVideoFormatsForCodec(NSArray<YMFormat *> *formats, NSStri
     }
     YMFormatsLog("codec %@ match %lu/%lu", codec, (unsigned long)matching.count, (unsigned long)formats.count);
     [matching sortUsingComparator:^NSComparisonResult(YMFormat *a, YMFormat *b) {
+        // Download maximum: resolution, HDR, fps, then bitrate.
         if (a.height != b.height) return a.height > b.height ? NSOrderedAscending : NSOrderedDescending;
-        if (a.fps != b.fps) return a.fps > b.fps ? NSOrderedAscending : NSOrderedDescending;
         if (a.isHDR != b.isHDR) return a.isHDR ? NSOrderedAscending : NSOrderedDescending;
+        if (a.fps != b.fps) return a.fps > b.fps ? NSOrderedAscending : NSOrderedDescending;
+        if (a.bitrate != b.bitrate) return a.bitrate > b.bitrate ? NSOrderedAscending : NSOrderedDescending;
         if (a.contentLength != b.contentLength) return a.contentLength > b.contentLength ? NSOrderedAscending : NSOrderedDescending;
         return NSOrderedSame;
     }];

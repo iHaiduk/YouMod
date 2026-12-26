@@ -147,7 +147,7 @@ static NSString *YMPlaylistNameFromData(NSDictionary *data) {
                 if (title.length) return title;
             }
         }
-        [stack addObjectsFromArray:node.allValues];
+        [stack addObjectsFromArray:((NSDictionary *)node).allValues];
     }
     return nil;
 }
@@ -347,7 +347,8 @@ BOOL YMPlaylistDownloadHandleButton(UIView *view) {
     [self.view bringSubviewToFront:button];
 }
 %new
-- (void)ymDownloadPlaylistTapped:(YMPlaylistDownloadButton *)button {
+- (void)ymDownloadPlaylistTapped:(UIButton *)sender {
+    YMPlaylistDownloadButton *button = (YMPlaylistDownloadButton *)sender;
     YMStartPlaylistDownload(button.controller ?: self);
 }
 %end

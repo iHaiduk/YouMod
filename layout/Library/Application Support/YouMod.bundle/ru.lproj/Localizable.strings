@@ -1015,10 +1015,13 @@
 "PLAYLIST_DOWNLOAD_QUEUED" = "%@: %ld видео добавлено в очередь скачивания, %ld пропущено";
 "PLAYLIST_DOWNLOAD_ALL_SKIPPED" = "%@: скачивать нечего, %ld уже скачано или в очереди";
 "PLAYLIST_DOWNLOAD_SUMMARY" = "%@: скачано %ld, пропущено %ld, ошибок %ld";
-"DUAL_CAPTIONS_HINT" = "Оригинал + перевод показываются одновременно. Выберите по одному в каждой секции.";
-"DUAL_CAPTIONS_ORIGINAL_SECTION" = "Оригинал (родные субтитры)";
-"DUAL_CAPTIONS_TRANSLATION_SECTION" = "Перевод (второй ряд)";
+"DUAL_CAPTIONS_HINT" = "Родные субтитры внизу, вторые вверху, показываются одновременно. Удержите второй ряд, чтобы перетащить его.";
+"DUAL_CAPTIONS_ORIGINAL_SECTION" = "Родные субтитры (внизу)";
+"DUAL_CAPTIONS_TRANSLATION_SECTION" = "Вторые субтитры (вверху)";
 "DUAL_CAPTIONS_STYLE_SECTION" = "Стиль второго ряда";
 "DUAL_CAPTIONS_ON" = "Вкл";
 "DUAL_CAPTIONS_OFF" = "Выкл";
 "DUAL_CAPTIONS_NO_TRACKS" = "У этого видео нет субтитровых дорожек";
+"DUAL_CAPTIONS_NOT_SELECTED" = "Не выбрано (выкл)";
+"DUAL_CAPTIONS_RESET_POSITION" = "Сбросить позицию второго ряда";
+"DUAL_CAPTIONS_MANUAL_POSITION" = "Вручную";

@@ -1017,10 +1017,13 @@
 "PLAYLIST_DOWNLOAD_QUEUED" = "%@: %ld videos added to the download queue, %ld skipped";
 "PLAYLIST_DOWNLOAD_ALL_SKIPPED" = "%@: nothing to download, %ld already downloaded or queued";
 "PLAYLIST_DOWNLOAD_SUMMARY" = "%@: %ld downloaded, %ld skipped, %ld failed";
-"DUAL_CAPTIONS_HINT" = "Original + translation are shown at the same time. Pick one in each section.";
-"DUAL_CAPTIONS_ORIGINAL_SECTION" = "Original (native captions)";
-"DUAL_CAPTIONS_TRANSLATION_SECTION" = "Translation (second row)";
+"DUAL_CAPTIONS_HINT" = "Native captions at the bottom, second captions at the top, shown at the same time. Long-press the second row to drag it.";
+"DUAL_CAPTIONS_ORIGINAL_SECTION" = "Native captions (bottom)";
+"DUAL_CAPTIONS_TRANSLATION_SECTION" = "Second captions (top)";
 "DUAL_CAPTIONS_STYLE_SECTION" = "Second row style";
 "DUAL_CAPTIONS_ON" = "On";
 "DUAL_CAPTIONS_OFF" = "Off";
 "DUAL_CAPTIONS_NO_TRACKS" = "This video has no caption tracks";
+"DUAL_CAPTIONS_NOT_SELECTED" = "Not selected (off)";
+"DUAL_CAPTIONS_RESET_POSITION" = "Reset second-row position";
+"DUAL_CAPTIONS_MANUAL_POSITION" = "Dragged";

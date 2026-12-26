@@ -341,6 +341,9 @@
 #define DualCaptionBackground @"YouModDualCaptionBackground"
 // Translation row explicitly off in the player menu (original row stays)
 #define DualCaptionTranslationOff @"YouModDualCaptionTranslationOff"
+// Manual drag position of the second row, fractions of the player size
+#define DualCaptionManualX @"YouModDualCaptionManualX"
+#define DualCaptionManualY @"YouModDualCaptionManualY"
 // Keep downloads running while the app is backgrounded (BackgroundDownload.x)
 #define BackgroundDownload @"YouModBackgroundDownload"
 // 0 = compatible MP4/M4A (H.264+AAC, plays immediately, default), 1 = maximum quality MKV/MKA (VP9/AV1+Opus)

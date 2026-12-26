@@ -1091,7 +1091,7 @@ static BOOL YMWatchTransitionIsFromShorts(YTWatchController *watchController) {
 //    Mode keeps its own setting (Default there stays native).
 //  - "Best"/specific targets compared resolution only, so at 1080p the
 //    regular format won over the higher-bitrate Premium variant with the
-//    same resolution. Ties now break by bitrate, then FPS.
+//    same resolution. Ties break HDR > FPS > bitrate > enhanced.
 //  - Restricted formats (1080p Premium enhanced bitrate, and any
 //    device-restricted 1440p/2160p) are absent from selectableVideoFormats:
 //    the redesigned selector only adds them back via addRestrictedFormats:
@@ -1106,7 +1106,8 @@ static BOOL ymVidQuality_isExternal = NO;
 
 static NSInteger getTargetQualityIndex() {
     if ([NSProcessInfo processInfo].lowPowerModeEnabled) {
-        return INTFORVAL(LowPowerQualityIndex);
+        NSInteger lowPower = INTFORVAL(LowPowerQualityIndex);
+        return lowPower <= 0 ? 1 : lowPower; // Default = Best here too
     }
     NSInteger index = [YouModNetworkMonitor networkType] == 2
         ? INTFORVAL(CellQualityIndex)
@@ -1121,13 +1122,21 @@ static NSInteger ymQualityResolution(MLFormat *format) {
     return labelResolution > 0 ? labelResolution : format.singleDimensionResolution;
 }
 
+// Maximum quality, no parameter traded away: resolution, then HDR over
+// SDR, then frame rate, then bitrate, then enhanced-bitrate (Premium).
 static BOOL ymFormatIsBetter(MLFormat *candidate, MLFormat *current) {
     if (current == nil) return YES;
     NSInteger candidateResolution = ymQualityResolution(candidate);
     NSInteger currentResolution = ymQualityResolution(current);
     if (candidateResolution != currentResolution) return candidateResolution > currentResolution;
+    BOOL candidateHDR = [candidate.qualityLabel containsString:@"HDR"];
+    BOOL currentHDR = [current.qualityLabel containsString:@"HDR"];
+    if (candidateHDR != currentHDR) return candidateHDR;
+    if (candidate.FPS != current.FPS) return candidate.FPS > current.FPS;
     if (candidate.bitrate != current.bitrate) return candidate.bitrate > current.bitrate;
-    return candidate.FPS > current.FPS;
+    BOOL candidateEnhanced = [candidate.qualityLabel containsString:@"Premium"];
+    BOOL currentEnhanced = [current.qualityLabel containsString:@"Premium"];
+    return candidateEnhanced && !currentEnhanced;
 }
 
 static NSString *getClosestQualityLabel(NSArray<MLFormat *> *videoFormats) {
