@@ -86,6 +86,12 @@ on:
         required: false
         type: boolean
 
+      miniplayer:
+        description: "Integrate YTAnotherMiniplayer (alternative miniplayer style)"
+        default: false
+        required: false
+        type: boolean
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -101,7 +107,7 @@ jobs:
       - name: Hide Sensitive Inputs
         uses: levibostian/action-hide-sensitive-inputs@v1
         with:
-          exclude_inputs: bundle_id,display_name,icon_url,ryd,ytweaks,youslider,gonerino,demc,volboost,ytuhd,ytshare,minimalnav,iosgridview
+          exclude_inputs: bundle_id,display_name,icon_url,ryd,ytweaks,youslider,gonerino,demc,volboost,ytuhd,ytshare,minimalnav,iosgridview,miniplayer
 
       - name: Install MEGA downloader
         if: ${{ startsWith(inputs.ipa_url, 'https://mega.nz/') }}
@@ -193,6 +199,7 @@ jobs:
           [ "${{ inputs.volboost }}" = true ] && rel irum0320/VolumeBoostYT '*_iphoneos-arm64.deb' volboostyt.deb
           [ "${{ inputs.minimalnav }}" = true ] && rel TributeOne/MinimalNav '*-rootless.deb' minimalnav.deb
           [ "${{ inputs.iosgridview }}" = true ] && rel TributeOne/IOSGridView '*-rootless.deb' iosgridview.deb
+          [ "${{ inputs.miniplayer }}" = true ] && ps com.ps.ytanotherminiplayer ytanotherminiplayer.deb
           gh release download nightly --repo "${{ github.repository }}" --pattern '*_iphoneos-arm64.deb' --output youmod.deb || \
             { rm -f youmod.deb; gh release download nightly --repo "Tonwalter888/YouMod" --pattern '*_iphoneos-arm64.deb' --output youmod.deb; } || \
             { rm -f youmod.deb; gh release download --repo "Tonwalter888/YouMod" --pattern '*_iphoneos-arm64.deb' --output youmod.deb; }
