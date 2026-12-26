@@ -648,7 +648,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
     // Download to a file and memory-map it: with parallel rounds, whole
     // responses as heap NSData copies are what ran the device out of memory.
     [[s downloadTaskWithRequest:req completionHandler:^(NSURL *location, NSURLResponse *resp, NSError *err) {
-        NSData *data = location ? [NSData dataWithContentsOfMappedFile:location.path] : nil;
+        NSData *data = location ? [NSData dataWithContentsOfURL:location options:NSDataReadingMappedIfSafe error:nil] : nil;
         completion(data, [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil, err);
         if (location) [[NSFileManager defaultManager] removeItemAtURL:location error:nil];
         [s finishTasksAndInvalidate];
