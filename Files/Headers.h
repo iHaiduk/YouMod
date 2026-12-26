@@ -641,9 +641,11 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 + (void)convertRow:(YMLibraryRow *)row completion:(void (^)(NSURL *convertedURL, NSString *failure))completion;
 - (void)startWithQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index playableURL:(NSURL *)playableURL presenter:(UIViewController *)presenter;
 - (BOOL)seekByInterval:(CGFloat)delta;
-- (void)handlePlayerVCDismissed;
-- (void)handlePlayerVCAppeared;
-- (void)handlePiPStopped;
+// The VC is passed so callbacks from a superseded player (restarted while
+// the old one was still dismissing / in PiP) cannot tear down the new one.
+- (void)handlePlayerVCDismissed:(UIViewController *)playerVC;
+- (void)handlePlayerVCAppeared:(UIViewController *)playerVC;
+- (void)handlePiPStopped:(UIViewController *)playerVC;
 @end
 
 // Player.x remote-command remapping must yield while the library player owns the controls.

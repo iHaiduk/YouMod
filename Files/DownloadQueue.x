@@ -702,8 +702,36 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
 
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 
+- (void)updateFooter {
+    UILabel *footer = [self.tableView.tableFooterView isKindOfClass:UILabel.class]
+        ? (UILabel *)self.tableView.tableFooterView : nil;
+    if (!footer) {
+        footer = [UILabel new];
+        footer.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        footer.textColor = UIColor.secondaryLabelColor;
+        footer.textAlignment = NSTextAlignmentCenter;
+        footer.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 36);
+        self.tableView.tableFooterView = footer;
+    }
+    footer.text = YMDownloadStorageSummary();
+}
+
 - (void)refresh {
     YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
+    if (self.tableView.isEditing) {
+        // Progress ticks arrive constantly; reloadData (or rebuilding the
+        // bar buttons, editButtonItem included) would tear down an
+        // in-flight drag-reorder. Update visible cells and the footer in
+        // place; structural changes land when editing ends (setEditing:).
+        for (NSIndexPath *ip in self.tableView.indexPathsForVisibleRows) {
+            if (ip.row >= (NSInteger)m.jobs.count) continue;
+            YMQueueCell *cell = [self.tableView cellForRowAtIndexPath:ip];
+            if ([cell isKindOfClass:YMQueueCell.class])
+                [cell configureWithJob:m.jobs[ip.row] paused:m.paused waitingForWiFi:[m waitingForWiFi]];
+        }
+        [self updateFooter];
+        return;
+    }
     BOOL anyDone = NO;
     for (YMQueueJob *j in m.jobs) if (j.state == YMQueueStateDone || j.state == YMQueueStateCancelled) { anyDone = YES; break; }
     __weak typeof(self) weakSelf = self;
@@ -717,14 +745,13 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     UIBarButtonItem *more = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:@[pause, clear]]];
     UIBarButtonItem *add = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addTapped)];
     self.navigationItem.rightBarButtonItems = @[more, add, self.editButtonItem];
-    UILabel *footer = [UILabel new];
-    footer.text = YMDownloadStorageSummary();
-    footer.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    footer.textColor = UIColor.secondaryLabelColor;
-    footer.textAlignment = NSTextAlignmentCenter;
-    footer.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 36);
-    self.tableView.tableFooterView = footer;
+    [self updateFooter];
     [self.tableView reloadData];
+}
+
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated {
+    [super setEditing:editing animated:animated];
+    if (!editing) [self refresh]; // apply whatever changed while editing
 }
 
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
@@ -823,8 +850,11 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
 
 #pragma mark - Drag to reorder (queued jobs only; the running job stays put)
 
+// Every row is editable so swipe actions (delete, leading Retry) work in
+// all states; only queued rows can move, and editing shows no delete
+// control (editingStyle None below).
 - (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip {
-    return [YMDownloadQueueManager shared].jobs[ip.row].state == YMQueueStateQueued;
+    return YES;
 }
 
 - (BOOL)tableView:(UITableView *)tv canMoveRowAtIndexPath:(NSIndexPath *)ip {

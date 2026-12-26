@@ -16,7 +16,10 @@ extern BOOL sStartupVideoPlaying;
         nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
             nw_path_status_t status = nw_path_get_status(path);
             if (status == nw_path_status_satisfied) {
-                if (nw_path_uses_interface_type(path, nw_interface_type_wifi)) {
+                // Wired (USB-C/USB Ethernet) counts as Wi-Fi: unmetered,
+                // so quality and Wi-Fi-only downloads treat it the same.
+                if (nw_path_uses_interface_type(path, nw_interface_type_wifi) ||
+                    nw_path_uses_interface_type(path, nw_interface_type_wired)) {
                     gNetworkType = 1;
                 } else if (nw_path_uses_interface_type(path, nw_interface_type_cellular)) {
                     gNetworkType = 2;
@@ -1168,6 +1171,7 @@ static MLQuickMenuVideoQualitySettingFormatConstraint *getConstraint(NSString *q
 }
 
 static NSArray<MLFormat *> *ymDedupedFormats(NSArray<MLFormat *> *formats) {
+    if (formats == nil) return nil; // preserve nil ("no list") vs empty
     NSMutableArray<MLFormat *> *deduped = [NSMutableArray arrayWithCapacity:formats.count];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (MLFormat *format in formats) {
@@ -1187,9 +1191,19 @@ static NSArray<MLFormat *> *ymDedupedFormats(NSArray<MLFormat *> *formats) {
 // in the classic-picker path). Any mismatch falls back to the original
 // list untouched.
 static NSArray<MLFormat *> *ymFormatsIncludingRestricted(NSArray<MLFormat *> *formats, id video) {
+    // The flag guards reentry (addRestrictedFormats: may read the
+    // selectable list back). Format callbacks can arrive off the main
+    // thread, so claim/release it under a lock — but never hold the lock
+    // across the merge itself, which runs unknown controller code.
     static BOOL merging = NO;
-    if (formats.count == 0 || video == nil || merging) return formats;
-    merging = YES;
+    static NSObject *mergingLock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ mergingLock = [NSObject new]; });
+    if (formats.count == 0 || video == nil) return formats;
+    @synchronized (mergingLock) {
+        if (merging) return formats;
+        merging = YES;
+    }
     NSArray<MLFormat *> *merged = nil;
     @try {
         YTVideoQualitySwitchRedesignedController *controller =
@@ -1206,7 +1220,7 @@ static NSArray<MLFormat *> *ymFormatsIncludingRestricted(NSArray<MLFormat *> *fo
     } @catch (id exception) {
         merged = nil;
     }
-    merging = NO;
+    @synchronized (mergingLock) { merging = NO; }
     return merged ?: formats;
 }
 
@@ -1242,17 +1256,36 @@ static NSHashTable *ymQualityManualVideos() {
 static void ymMarkManualQualitySelection(id singleVideo) {
     if (singleVideo == nil) return;
     @synchronized (ymQualityManualVideos()) {
-        [ymQualityManualVideos() addObject:singleVideo];
+        NSMutableArray *related = [NSMutableArray arrayWithObject:singleVideo];
         if ([singleVideo respondsToSelector:@selector(playerItem)] && [singleVideo playerItem] != nil) {
-            [ymQualityManualVideos() addObject:[singleVideo playerItem]];
+            [related addObject:[singleVideo playerItem]];
         }
         for (NSString *key in @[@"singleVideo", @"videoData"]) {
             @try {
                 id video = [singleVideo valueForKey:key];
-                if (video != nil) [ymQualityManualVideos() addObject:video];
+                if (video != nil) [related addObject:video];
             } @catch (id exception) {
             }
         }
+        // The MLAVPlayer path checks the owner through its MLVideo
+        // (MLAVPlayer.video), which none of the objects above is. Mark the
+        // MLVideo reachable from each related object too, so a manual pick
+        // is respected on that path as well.
+        for (id object in [related copy]) {
+            for (NSString *key in @[@"video", @"_video"]) {
+                @try {
+                    id video = [object valueForKey:key];
+                    if (video != nil && video != object) [related addObject:video];
+                } @catch (id exception) {
+                }
+            }
+            @try {
+                id video = [[object valueForKey:@"playbackData"] valueForKey:@"video"];
+                if (video != nil) [related addObject:video];
+            } @catch (id exception) {
+            }
+        }
+        for (id object in related) [ymQualityManualVideos() addObject:object];
     }
 }
 
@@ -1282,13 +1315,16 @@ static void ymApplyTargetQuality(id owner, NSArray<MLFormat *> *formats) {
             if (currentConstraint != nil && currentConstraint != state[@"constraint"]) return;
         }
         MLQuickMenuVideoQualitySettingFormatConstraint *constraint = getConstraint(qualityLabel);
-        [owner setVideoFormatConstraint:constraint];
+        // Record state before applying: the setter can synchronously
+        // re-enter here via a format-list refresh, and the reentrant call
+        // must see our label/constraint instead of applying again.
         if (state == nil) {
             state = [NSMutableDictionary dictionary];
             [ymQualityAppliedState() setObject:state forKey:owner];
         }
         state[@"label"] = qualityLabel;
         state[@"constraint"] = constraint;
+        [owner setVideoFormatConstraint:constraint];
     }
 }
 
@@ -1340,13 +1376,22 @@ static void ymHandleManualQualitySelection(id singleVideo, MLFormat *format) {
 
 %hook YTVideoQualitySwitchOriginalController
 - (void)singleVideo:(id)singleVideo didSelectVideoFormat:(MLFormat *)format {
+    ymMarkManualQualitySelection(singleVideo); // before %orig can refresh formats
     %orig;
     ymHandleManualQualitySelection(singleVideo, format);
 }
 %end
 
 %hook YTVideoQualitySwitchRedesignedController
+// selectableVideoFormats already includes the restricted formats (getter
+// hook below), and this controller calls addRestrictedFormats: on top of
+// that list — dedupe so restricted rows don't appear twice (once as a
+// selectable row, once behind the Premium upsell).
+- (NSArray *)addRestrictedFormats:(NSArray <MLFormat *> *)formats {
+    return ymDedupedFormats(%orig);
+}
 - (void)singleVideo:(id)singleVideo didSelectVideoFormat:(MLFormat *)format {
+    ymMarkManualQualitySelection(singleVideo); // before %orig can refresh formats
     %orig;
     ymHandleManualQualitySelection(singleVideo, format);
 }
@@ -1418,7 +1463,7 @@ static void ymHandleManualQualitySelection(id singleVideo, MLFormat *format) {
     if (self.redesignedController == nil) self.redesignedController = [[%c(YTVideoQualitySwitchRedesignedController) alloc] initWithServiceRegistryScope:nil parentResponder:nil];
     [self.redesignedController setValue:[self valueForKey:@"_video"] forKey:@"_video"];
     NSArray <MLFormat *> *newFormats = ymDedupedFormats([self.redesignedController addRestrictedFormats:formats]);
-    %orig(newFormats);
+    %orig(newFormats ?: formats);
 }
 - (void)dealloc {
     self.redesignedController = nil;

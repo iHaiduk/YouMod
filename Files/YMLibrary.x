@@ -690,17 +690,23 @@ static void YMLibraryInstallBackgroundObservers(void) {
 // can be gone by then (e.g. the library screen was rebuilt while in PiP), so
 // re-present onto the topmost view controller instead of leaving a blank screen.
 @implementation YMLibraryPlayerPiPDelegate
+// Callbacks from a superseded player VC (a new playback started while the
+// old one was still in PiP) must not touch the new player's state.
 - (void)playerViewControllerDidStartPictureInPicture:(AVPlayerViewController *)playerViewController {
-    ymLibraryPiPActive = YES;
+    if (playerViewController == ymLibraryPlayerVC) ymLibraryPiPActive = YES;
 }
 - (void)playerViewControllerDidStopPictureInPicture:(AVPlayerViewController *)playerViewController {
-    ymLibraryPiPActive = NO;
-    [[YMLibraryPlayerController sharedController] handlePiPStopped];
+    if (playerViewController == ymLibraryPlayerVC) ymLibraryPiPActive = NO;
+    [[YMLibraryPlayerController sharedController] handlePiPStopped:playerViewController];
 }
 - (void)playerViewController:(AVPlayerViewController *)playerViewController failedToStartPictureInPictureWithError:(NSError *)error {
-    ymLibraryPiPActive = NO;
+    if (playerViewController == ymLibraryPlayerVC) ymLibraryPiPActive = NO;
 }
 - (void)playerViewController:(AVPlayerViewController *)playerViewController restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL restored))completionHandler {
+    if (playerViewController != ymLibraryPlayerVC) {
+        completionHandler(NO); // superseded player: let its PiP window close
+        return;
+    }
     if (playerViewController.presentingViewController) {
         completionHandler(YES);
         return;
@@ -734,7 +740,7 @@ static void *kYMLibraryTimeControlContext = &kYMLibraryTimeControlContext;
 static void *kYMLibraryItemStatusContext = &kYMLibraryItemStatusContext;
 static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlaybackRate";
 
-@interface YMLibraryPlayerController ()
+@interface YMLibraryPlayerController () <UIGestureRecognizerDelegate>
 @property (nonatomic, assign, getter=isActive) BOOL active;
 @property (nonatomic, strong) NSArray<YMLibraryRow *> *queue;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *order; // queue indices in playback order
@@ -744,6 +750,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, assign) NSUInteger generation;  // invalidates stale conversion completions
 @property (nonatomic, strong) YMLibraryPlayerViewController *playerVC;
 @property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic, weak) AVPlayerItem *observedItem; // the item we added KVO/notification observers to
+@property (nonatomic, copy) NSDictionary *savedNowPlayingInfo; // YouTube's, restored on teardown
 @property (nonatomic, strong) YMLibraryRow *currentRow;
 @property (nonatomic, assign) BOOL shuffle;
 @property (nonatomic, assign) YMLibraryRepeatMode repeatMode;
@@ -775,12 +783,12 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @implementation YMLibraryPlayerViewController
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [[YMLibraryPlayerController sharedController] handlePlayerVCAppeared];
+    [[YMLibraryPlayerController sharedController] handlePlayerVCAppeared:self];
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     if (self.isBeingDismissed || (self.presentingViewController == nil && self.isMovingFromParentViewController)) {
-        [[YMLibraryPlayerController sharedController] handlePlayerVCDismissed];
+        [[YMLibraryPlayerController sharedController] handlePlayerVCDismissed:self];
     }
 }
 @end
@@ -861,7 +869,15 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 
 - (void)startWithQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index playableURL:(NSURL *)playableURL presenter:(UIViewController *)presenter {
     if (queue.count == 0 || index < 0 || index >= (NSInteger)queue.count || !presenter) return;
-    if (self.active) [self teardown];
+    if (self.active) {
+        // Explicitly retire the old player: its PiP window and modal would
+        // otherwise linger over the new one (and its late dismiss/PiP-stop
+        // callbacks are ignored by identity in the handlers below).
+        YMLibraryPlayerViewController *oldVC = self.playerVC;
+        [self teardown];
+        oldVC.player = nil; // stops PiP; AVPlayerViewController has no stop API
+        if (oldVC.presentingViewController) [oldVC dismissViewControllerAnimated:NO completion:nil];
+    }
     // Stop everything else that is playing (YouTube's player and any AVPlayer) so it doesn't mix with the opened file.
     YouModPauseAllPlayers();
 
@@ -878,7 +894,10 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     YMLibraryPlayerViewController *playerVC = [YMLibraryPlayerViewController new];
     playerVC.allowsPictureInPicturePlayback = YES;
     playerVC.entersFullScreenWhenPlaybackBegins = YES;
-    AVPlayer *player = [AVPlayer playerWithURL:playableURL];
+    // No initial item: loadItemAtIndex: installs the first one (with its
+    // observers). playerWithURL: would leave an unobserved item whose
+    // removeObserver in loadItemAtIndex: raises NSRangeException.
+    AVPlayer *player = [AVPlayer new];
     // Keep video files playing (audio continues) when the app is backgrounded or the screen locks.
     player.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible;
     playerVC.player = player;
@@ -892,6 +911,9 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     ymLibraryPlaybackSuppressed = NO;
     YMLibraryInstallBackgroundObservers();
 
+    // Remember YouTube's Now Playing entry so teardown can put it back
+    // instead of leaving the lock screen blank.
+    self.savedNowPlayingInfo = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     [self buildOverlay];
     [self installPlayerObservers];
     [self installRemoteCommands];
@@ -907,14 +929,14 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     }];
 }
 
-- (void)handlePlayerVCAppeared {
-    if (!self.active) return;
+- (void)handlePlayerVCAppeared:(UIViewController *)playerVC {
+    if (!self.active || playerVC != self.playerVC) return;
     self.dismissedWhilePiP = NO;
     [self pokeOverlay];
 }
 
-- (void)handlePlayerVCDismissed {
-    if (!self.active) return;
+- (void)handlePlayerVCDismissed:(UIViewController *)playerVC {
+    if (!self.active || playerVC != self.playerVC) return;
     // Dismissed while PiP is playing: playback continues in the PiP window, teardown waits for PiP stop.
     if (ymLibraryPiPActive) {
         self.dismissedWhilePiP = YES;
@@ -924,8 +946,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     [self teardown];
 }
 
-- (void)handlePiPStopped {
-    if (!self.active) return;
+- (void)handlePiPStopped:(UIViewController *)playerVC {
+    if (!self.active || playerVC != self.playerVC) return;
     // Restore re-presents the player before PiP stops; only a player that is gone for good ends here.
     if (self.dismissedWhilePiP || !self.playerVC.presentingViewController) [self teardown];
 }
@@ -939,7 +961,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     [self removePlayerObservers];
     [self removeInterruptionObservers];
     [self removeRemoteCommands];
-    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = self.savedNowPlayingInfo;
+    self.savedNowPlayingInfo = nil;
     if (@available(iOS 13.0, *)) [MPNowPlayingInfoCenter defaultCenter].playbackState = MPNowPlayingPlaybackStateStopped;
     [self.overlayFadeTimer invalidate];
     self.overlayFadeTimer = nil;
@@ -1113,10 +1136,12 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 
 - (void)loadItemAtIndex:(NSInteger)index playableURL:(NSURL *)playableURL autoplay:(BOOL)autoplay {
     YMLibraryRow *row = self.queue[index];
-    AVPlayerItem *oldItem = self.player.currentItem;
-    if (oldItem) {
-        [oldItem removeObserver:self forKeyPath:@"status" context:kYMLibraryItemStatusContext];
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:oldItem];
+    // Only ever remove observers from the item we added them to:
+    // removeObserver for a key path never observed raises NSRangeException.
+    if (self.observedItem) {
+        [self.observedItem removeObserver:self forKeyPath:@"status" context:kYMLibraryItemStatusContext];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:self.observedItem];
+        self.observedItem = nil;
     }
     self.index = index;
     self.currentRow = row;
@@ -1125,6 +1150,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     self.convertingView.hidden = YES;
 
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playableURL];
+    self.observedItem = item;
     [item addObserver:self forKeyPath:@"status" options:0 context:kYMLibraryItemStatusContext];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(itemDidPlayToEnd)
                                                  name:AVPlayerItemDidPlayToEndTimeNotification object:item];
@@ -1280,10 +1306,10 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     }
     [self.player removeObserver:self forKeyPath:@"rate" context:kYMLibraryRateContext];
     [self.player removeObserver:self forKeyPath:@"timeControlStatus" context:kYMLibraryTimeControlContext];
-    AVPlayerItem *item = self.player.currentItem;
-    if (item) {
-        [item removeObserver:self forKeyPath:@"status" context:kYMLibraryItemStatusContext];
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:item];
+    if (self.observedItem) {
+        [self.observedItem removeObserver:self forKeyPath:@"status" context:kYMLibraryItemStatusContext];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:self.observedItem];
+        self.observedItem = nil;
     }
 }
 
@@ -1311,6 +1337,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         [self updateNowPlaying];
     } else if (context == kYMLibraryItemStatusContext) {
         AVPlayerItem *item = object;
+        if (item != self.observedItem) return; // stale item from a previous load
         if (item.status == AVPlayerItemStatusReadyToPlay) {
             [self applySubtitlePreferenceToItem:item];
             [self rebuildMenu];
@@ -1596,7 +1623,24 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         [self.audioTitleLabel.leadingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.leadingAnchor constant:24],
         [self.audioTitleLabel.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-24],
     ]];
+    // A tap anywhere on the video brings the overlay bar back from its
+    // fade. Pure observer: never cancels touches and recognizes alongside
+    // the system player's own gestures (controls toggle, double-tap seek).
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                          action:@selector(overlayTapRecognized)];
+    tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
+    [self.playerVC.view addGestureRecognizer:tap];
     [self pokeOverlay];
+}
+
+- (void)overlayTapRecognized {
+    if (self.active) [self pokeOverlay];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
 }
 
 // Overlay dims after a few idle seconds so it does not sit on the video; any tap restores it.
@@ -3077,10 +3121,13 @@ static UIView *YMFindView(UIView *root, Class cls) {
     bar.hidden = state != 1;
     bar.progress = [job[@"progress"] floatValue];
     UIButton *button = row[@"button"];
-    [button setImage:[UIImage systemImageNamed:state == 3 ? @"arrow.clockwise.circle" : @"xmark.circle"]
+    // Tapping a failed row opens the failure alert (Retry lives there), so
+    // the icon says "failed", not "retry".
+    [button setImage:[UIImage systemImageNamed:state == 3 ? @"exclamationmark.circle" : @"xmark.circle"]
             forState:UIControlStateNormal];
-    button.accessibilityLabel = [YMLibraryHelpers localizedText:state == 3 ? @"LIBRARY_DOWNLOAD_RETRY" : @"CANCEL"
-                                                       fallback:state == 3 ? @"Retry" : @"Cancel"];
+    button.tintColor = state == 3 ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+    button.accessibilityLabel = [YMLibraryHelpers localizedText:state == 3 ? @"QUEUE_FAILED" : @"CANCEL"
+                                                       fallback:state == 3 ? @"Failed" : @"Cancel"];
     // Priority bump only for waiting jobs that are not already next.
     ((UIButton *)row[@"nextButton"]).hidden = !(state == 0 && ![job[@"isNext"] boolValue]);
 }
