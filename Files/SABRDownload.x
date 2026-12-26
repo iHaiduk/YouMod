@@ -1123,7 +1123,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             progress(frac, heldBytes, NO);
         }
         if (alreadyDone) finish(nil);
-        else round();
+        else callRound();
     });
 }
 
