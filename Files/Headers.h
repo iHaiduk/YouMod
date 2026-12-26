@@ -842,6 +842,8 @@ extern NSArray<YMOverlayButtonSpec *> *YMRegisteredOverlayButtons(void);
 extern NSArray<YMOverlayButtonSpec *> *YMOrderedOverlayButtons(void);
 extern BOOL YMIsOverlayButtonEnabled(NSString *identifier);
 extern BOOL YMIsOverlayButtonBottom(NSString *identifier);
+// Effective download-button position; unset pref means Both (overlay + under player)
+extern NSInteger YMDownloadButtonPosition(void);
 extern void YMPushOverlayButtonOrder(id host);
 // Dual captions in-player menu (DualCaptions.x)
 extern void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceView);

@@ -52,11 +52,28 @@ NSArray<YMOverlayButtonSpec *> *YMRegisteredOverlayButtons(void) {
     }];
 }
 
+NSInteger YMDownloadButtonPosition(void) {
+    // Unset means Both: the overlay download button used to be there by
+    // default, and silently losing it reads as a regression.
+    if ([[NSUserDefaults standardUserDefaults] objectForKey:DownloadButtonPosition] == nil) return 2;
+    return INTFORVAL(DownloadButtonPosition);
+}
+
 BOOL YMIsOverlayButtonEnabled(NSString *identifier) {
     if (!identifier || identifier.length == 0) return NO;
     if ([identifier isEqualToString:@"download.video"]) {
         if (!IS_ENABLED(DownloadManager)) return NO;
-        return INTFORVAL(DownloadButtonPosition) != DownloadButtonPositionUnderPlayer;
+        return YMDownloadButtonPosition() != DownloadButtonPositionUnderPlayer;
+    }
+    // The PiP button duplicates YouTube's own miniplayer/PiP affordance
+    // (two near-identical "screen" icons); only show it when the user
+    // explicitly enabled it in the overlay button order settings.
+    if ([identifier isEqualToString:@"pip.video"]) {
+        NSArray *savedOrder = [[NSUserDefaults standardUserDefaults] arrayForKey:OverlayButtonOrder];
+        for (NSDictionary *entry in savedOrder) {
+            if ([entry[@"id"] isEqualToString:identifier]) return [entry[@"enabled"] boolValue];
+        }
+        return NO;
     }
     if ([identifier isEqualToString:@"sponsorblock.toggle"]) return IS_ENABLED(SBEnabled) && IS_ENABLED(SBShowButton);
     NSArray *savedOrder = [[NSUserDefaults standardUserDefaults] arrayForKey:OverlayButtonOrder];
@@ -75,7 +92,7 @@ BOOL YMIsOverlayButtonEnabled(NSString *identifier) {
     else if ([identifier isEqualToString:@"share.video"]) return IS_ENABLED(ShareButton);
     else if ([identifier isEqualToString:@"loop.video"]) return IS_ENABLED(LoopButton);
     else if ([identifier isEqualToString:@"caption.video"]) return IS_ENABLED(CaptionButton);
-    else if ([identifier isEqualToString:@"download.video"]) return IS_ENABLED(DownloadManager) && INTFORVAL(DownloadButtonPosition) != DownloadButtonPositionUnderPlayer;
+    else if ([identifier isEqualToString:@"download.video"]) return IS_ENABLED(DownloadManager) && YMDownloadButtonPosition() != DownloadButtonPositionUnderPlayer;
     return YES;
 }
 
@@ -241,6 +258,23 @@ NSArray<YMOverlayButtonSpec *> *YMOrderedOverlayButtons(void) {
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
     UIImage *image = [UIImage systemImageNamed:symbolName withConfiguration:config];
     [button setImage:image forState:UIControlStateNormal];
+    button.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [button setTintColor:color];
+}
+
++ (void)refreshSponsorBlockButton:(YTQTMButton *)button player:(YTPlayerViewController *)player {
+    // Explicit state on the video itself:
+    //  green filled shield = active and this video has segments
+    //  white shield        = active, no segments (yet) on this video
+    //  gray slashed shield = inactive for this video (menu toggle off / whitelisted channel)
+    BOOL active = player && sbActiveForVideo(player);
+    NSUInteger segments = 0;
+    @try { segments = player.sbSegments.count; } @catch (id ex) {}
+    NSString *symbol = !active ? @"shield.slash" : (segments > 0 ? @"shield.fill" : @"shield");
+    UIColor *color = !active ? [UIColor colorWithWhite:1.0 alpha:0.45]
+                   : (segments > 0 ? [UIColor systemGreenColor] : [UIColor whiteColor]);
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
+    [button setImage:[UIImage systemImageNamed:symbol withConfiguration:config] forState:UIControlStateNormal];
     button.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [button setTintColor:color];
 }
@@ -456,6 +490,8 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
         trailingCenterX = centerX;
         prevHalfWidth = width / 2.0;
         [self bringSubviewToFront:btn];
+        if ([spec.identifier isEqualToString:@"sponsorblock.toggle"])
+            [YMOverlayHelpers refreshSponsorBlockButton:btn player:player];
     }
 }
 - (void)setOverlayVisible:(BOOL)visible {
@@ -628,6 +664,8 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
         trailingCenterX = centerX;
         prevHalfWidth = width / 2.0;
         [self bringSubviewToFront:btn];
+        if ([spec.identifier isEqualToString:@"sponsorblock.toggle"])
+            [YMOverlayHelpers refreshSponsorBlockButton:btn player:player];
         [laidOutButtons addObject:btn];
     }
 

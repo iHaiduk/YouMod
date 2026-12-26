@@ -20,6 +20,7 @@
 + (UIFont *)overlayTextButtonFont:(NSString *)text maxSize:(CGSize)maxSize;
 // Sets an SF Symbol icon; "moon" turns red while the sleep timer is active.
 + (void)setOverlayButtonIcon:(YTQTMButton *)button symbolName:(NSString *)symbolName;
++ (void)refreshSponsorBlockButton:(YTQTMButton *)button player:(YTPlayerViewController *)player;
 // Creates the spec's button (text or icon), wires ymOverlayButtonTapped: and installs it in parent.
 + (YTQTMButton *)createOverlayButton:(UIView *)parent spec:(YMOverlayButtonSpec *)spec;
 // Creates/attaches a frosted-glass effect to view when the class is available.

@@ -374,7 +374,7 @@ NSString *YouModGlobalAuthHeader = nil;
 @implementation YouModDownloadActions (ContentActions)
 
 + (void)configureDownloadButtonForView:(_ASDisplayView *)view identifier:(NSString *)identifier {
-    if (!IS_ENABLED(DownloadManager) || INTFORVAL(DownloadButtonPosition) == DownloadButtonPositionOverlay) return;
+    if (!IS_ENABLED(DownloadManager) || YMDownloadButtonPosition() == DownloadButtonPositionOverlay) return;
     if ([identifier isEqualToString:@"id.ui.add_to.offline.button"]) {
         view.userInteractionEnabled = YES;
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:view action:@selector(YouModDownloadButtonTapped:)];
