@@ -74,13 +74,18 @@ static void YMBGStopKeepAlive(void) {
     }
 }
 
-static void YMBGNotifyFinished(void) {
+// Terminal outcome notification, called only from verified finish paths
+// (queue finishJob / manual download). The old busy->idle tick notified
+// "downloaded" for failures and cancels too.
+void YMBackgroundDownloadFinished(BOOL success, NSString *message) {
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) return;
     UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
     [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
         if (settings.authorizationStatus != UNAuthorizationStatusAuthorized &&
             settings.authorizationStatus != UNAuthorizationStatusProvisional) return;
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = LOC(@"DOWNLOAD_COMPLETED");
+        content.title = success ? LOC(@"DOWNLOAD_COMPLETED") : LOC(@"DOWNLOAD_FAILED");
+        if (message.length) content.body = message;
         content.sound = [UNNotificationSound defaultSound];
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
                                                                               content:content
@@ -97,7 +102,6 @@ static void YMBGTick(void) {
     } else {
         YMBGStopKeepAlive();
     }
-    if (YMBGWasBusy && !busy && !active) YMBGNotifyFinished();
     YMBGWasBusy = busy;
 }
 

@@ -14,6 +14,8 @@
                  progress:(void (^)(float fraction, unsigned long long bytesDownloaded))progress
                completion:(void (^)(NSURL *audioURL, NSString *err))completion;
 + (void)cancelCurrent;
+// After a successful mux consumed the track files: drop their resume state.
++ (void)clearPartialsForTrackFiles:(NSArray<NSURL *> *)files;
 // Build the next downloads from this resolved player response instead of the
 // playing video's captured request (nil = back to the captured request).
 + (void)useResolvedResponse:(id)response capture:(NSDictionary *)capture;

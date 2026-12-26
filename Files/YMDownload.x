@@ -26,6 +26,10 @@ static void YMDownloadNotifyFinished(BOOL success, NSString *error) {
         void (^h)(BOOL, NSString *) = gYMDownloadFinishHandler;
         gYMDownloadFinishHandler = nil; gYMDownloadProgressObserver = nil;
         if (h) h(success, error);
+        // Manual download (no queue): background outcome notification.
+        // Queue jobs notify from finishJob after verifying the file.
+        else if (![error isEqualToString:LOC(@"DOWNLOAD_CANCELLED")])
+            YMBackgroundDownloadFinished(success, success ? nil : error);
     });
 }
 static YMDownloadProgressView *gYMDownloadProgressView = nil;
@@ -343,7 +347,16 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
         [gYMDownloadProgressView updateProgress:1.0 title:LOC(@"MERGING_VID") subtitle:nil];
     });
     YMFFmpegMuxTracks(videoURL, audioURLs, audioFormats, subtitles, output, ^(BOOL success, NSString *failure) {
+        // Success is only success with a real file on disk.
+        unsigned long long outputBytes = success
+            ? [[[NSFileManager defaultManager] attributesOfItemAtPath:output.path error:nil][NSFileSize]
+               unsignedLongLongValue] : 0;
+        if (success && outputBytes == 0) {
+            success = NO;
+            failure = LOC(@"DOWNLOAD_FAILED");
+        }
         if (success) {
+            [YMSABR clearPartialsForTrackFiles:temporaries];
             for (NSURL *url in temporaries) {
                 [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
             }
@@ -358,7 +371,8 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
             });
             YMDownloadNotifyFinished(YES, nil);
         } else {
-            [YMDownloadHelpers failWithMessage:(failure ?: LOC(@"DOWNLOAD_FAILED")) temporaries:temporaries];
+            // Keep the downloaded tracks: retry resumes at the mux.
+            [YMDownloadHelpers failWithMessage:(failure ?: LOC(@"DOWNLOAD_FAILED")) temporaries:@[]];
         }
     });
 }

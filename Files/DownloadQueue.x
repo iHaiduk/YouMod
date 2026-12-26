@@ -391,7 +391,7 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
             YMSaveBatches(batches);
         }
     }
-    job.state = YMQueueStateQueued; job.error = nil; job.progress = 0; job.autoRetries = 0;
+    job.state = YMQueueStateQueued; job.error = nil; job.autoRetries = 0; // progress kept: resume continues from it
     [self changed]; [self pump];
 }
 
@@ -429,10 +429,22 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
 - (void)finishJob:(YMQueueJob *)job success:(BOOL)ok error:(NSString *)err {
     [YMSABR useResolvedResponse:nil capture:nil];
     if (self.running == job) self.running = nil;
+    // Verified success: the file must actually be in the library.
+    if (ok && job.destination == YMDownloadDestinationFiles) {
+        NSString *tag = [NSString stringWithFormat:@"v [%@]", job.videoID];
+        BOOL exists = NO;
+        for (NSURL *url in [YMDownloadHelpers existingDownloadsForFileName:tag]) {
+            unsigned long long size = [[[NSFileManager defaultManager]
+                attributesOfItemAtPath:url.path error:nil][NSFileSize] unsignedLongLongValue];
+            if (size > 0) exists = YES;
+        }
+        if (!exists) { ok = NO; err = YMQLoc(@"DOWNLOAD_FAILED", @"Download failed"); }
+    }
     job.state = ok ? YMQueueStateDone : YMQueueStateFailed;
     job.error = ok ? nil : err; job.progress = ok ? 1 : job.progress;
     if (ok) YMAssignToLibraryPlaylist(job.videoID, job.libraryPlaylistID);
     YMBatchJobFinished(job, ok);
+    YMBackgroundDownloadFinished(ok, ok ? job.title : err);
     [self changed];
     [self pump];
 }
@@ -495,7 +507,7 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self pump]; });
         return;
     }
-    self.running = job; job.state = YMQueueStateRunning; job.progress = 0;
+    self.running = job; job.state = YMQueueStateRunning; // progress kept: resume continues from it
     job.stage = YMQLoc(@"QUEUE_PREPARING", @"Preparing…");
     [self changed];
 
@@ -582,9 +594,9 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
             [YMPlayerResolver appendLog:[NSString stringWithFormat:@"queue: %@ failed (%@), automatic retry %d/%d", j.videoID, err, j.autoRetries, kYMQueueAutoRetries]];
             [YMSABR useResolvedResponse:nil capture:nil];
             if (self.running == j) self.running = nil;
-            j.state = YMQueueStateQueued; j.progress = 0;
+            j.state = YMQueueStateQueued; // progress kept for resume
             [self changed];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self pump]; });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * j.autoRetries) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self pump]; });
             return;
         }
         YMDownloadSetQuietFailure(NO);

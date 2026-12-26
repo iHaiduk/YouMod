@@ -741,11 +741,94 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
     return NO;
 }
 
+// Partial downloads survive errors, app kills and expired signed URLs:
+// track files + segment state live in Application Support keyed by
+// video+itags, and a retry resumes by reporting the held buffered range
+// (duplicates at/below lastSequence are dropped on ingest). Deleted only
+// on user cancel or after the mux consumed them (YMDownload clears the
+// state file; the track files themselves are the mux temporaries).
++ (NSURL *)partialDirectory {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+        inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"YouMod/partials" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
++ (NSString *)partialKeyForVideoID:(NSString *)videoID videoItag:(uint64_t)videoItag audioItag:(uint64_t)audioItag {
+    return videoID.length ? [NSString stringWithFormat:@"%@_%llu_%llu", videoID, videoItag, audioItag] : nil;
+}
+
++ (void)savePartialState:(NSString *)key tracks:(NSArray<YMSABRTrack *> *)tracks {
+    if (!key.length) return;
+    NSMutableArray *entries = [NSMutableArray array];
+    for (YMSABRTrack *t in tracks) {
+        [t.handle synchronizeFile];
+        [entries addObject:@{
+            @"itag": @(t.format.itag), @"file": t.fileURL.lastPathComponent ?: @"",
+            @"lastSequence": @(t.lastSequence), @"firstSequence": @(t.firstSequence),
+            @"firstStartMs": @(t.firstStartMs), @"downloadedMs": @(t.downloadedMs),
+            @"endSegment": @(t.endSegment), @"endTimeMs": @(t.endTimeMs),
+            @"bytesWritten": @(t.bytesWritten), @"initWritten": @(t.initWritten),
+        }];
+    }
+    NSURL *url = [[self partialDirectory] URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"plist"]];
+    [entries writeToURL:url atomically:YES];
+}
+
++ (void)clearPartialState:(NSString *)key deleteFiles:(BOOL)deleteFiles {
+    if (!key.length) return;
+    NSURL *url = [[self partialDirectory] URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"plist"]];
+    if (deleteFiles) {
+        for (NSDictionary *entry in [NSArray arrayWithContentsOfURL:url]) {
+            NSString *file = entry[@"file"];
+            if ([file isKindOfClass:[NSString class]] && file.length)
+                [[NSFileManager defaultManager] removeItemAtURL:
+                    [[self partialDirectory] URLByAppendingPathComponent:file] error:nil];
+        }
+    }
+    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+}
+
+// Reopens a saved partial track for appending when the file on disk still
+// matches the saved byte count; otherwise returns nil (fresh start).
++ (YMSABRTrack *)restorePartialTrack:(YMSABRFormat *)fmt key:(NSString *)key {
+    if (!key.length) return nil;
+    NSURL *stateURL = [[self partialDirectory] URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"plist"]];
+    for (NSDictionary *entry in [NSArray arrayWithContentsOfURL:stateURL]) {
+        if ([entry[@"itag"] unsignedLongLongValue] != fmt.itag) continue;
+        NSString *file = entry[@"file"];
+        if (![file isKindOfClass:[NSString class]] || !file.length) return nil;
+        NSURL *fileURL = [[self partialDirectory] URLByAppendingPathComponent:file];
+        unsigned long long size = [[[NSFileManager defaultManager]
+            attributesOfItemAtPath:fileURL.path error:nil][NSFileSize] unsignedLongLongValue];
+        if (size == 0 || size != [entry[@"bytesWritten"] unsignedLongLongValue]) return nil;
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:fileURL.path];
+        if (!handle) return nil;
+        [handle seekToEndOfFile];
+        YMSABRTrack *t = [YMSABRTrack new];
+        t.format = fmt; t.fileURL = fileURL; t.handle = handle;
+        t.lastSequence = [entry[@"lastSequence"] unsignedLongLongValue];
+        t.firstSequence = [entry[@"firstSequence"] unsignedLongLongValue];
+        t.firstStartMs = [entry[@"firstStartMs"] unsignedLongLongValue];
+        t.downloadedMs = [entry[@"downloadedMs"] unsignedLongLongValue];
+        t.endSegment = [entry[@"endSegment"] unsignedLongLongValue];
+        t.endTimeMs = [entry[@"endTimeMs"] unsignedLongLongValue];
+        t.bytesWritten = size;
+        t.initWritten = [entry[@"initWritten"] boolValue];
+        return t;
+    }
+    return nil;
+}
+
 // Fresh unique temp file per track (per download, so stale or concurrent runs
 // can't collide).
-+ (YMSABRTrack *)makeTrack:(YMSABRFormat *)fmt extension:(NSString *)ext {
-    NSString *name = [NSString stringWithFormat:@"sabr_%llu_%@.%@", fmt.itag, [NSUUID UUID].UUIDString, ext];
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
++ (YMSABRTrack *)makeTrack:(YMSABRFormat *)fmt extension:(NSString *)ext key:(NSString *)key {
+    NSString *name = key.length
+        ? [NSString stringWithFormat:@"%@_%llu.%@", key, fmt.itag, ext]
+        : [NSString stringWithFormat:@"sabr_%llu_%@.%@", fmt.itag, [NSUUID UUID].UUIDString, ext];
+    NSString *path = key.length
+        ? [[self partialDirectory] URLByAppendingPathComponent:name].path
+        : [NSTemporaryDirectory() stringByAppendingPathComponent:name];
     [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
     YMSABRTrack *t = [YMSABRTrack new];
     t.format = fmt;
@@ -800,8 +883,17 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         YMSABRSessionState *ss = fresh ? [YMSABRSessionState new] : nil;
 
         gSABRCancel = NO;
-        YMSABRTrack *videoTrack = wantVideo ? [YMSABRHelpers makeTrack:videoFmt extension:@"mp4"] : nil;
-        YMSABRTrack *audioTrack = [YMSABRHelpers makeTrack:audioFmt extension:@"m4a"];
+        NSString *partialKey = [YMSABRHelpers partialKeyForVideoID:videoID videoItag:videoItag audioItag:audioItag];
+        YMSABRTrack *videoTrack = wantVideo
+            ? ([YMSABRHelpers restorePartialTrack:videoFmt key:partialKey]
+               ?: [YMSABRHelpers makeTrack:videoFmt extension:@"mp4" key:partialKey]) : nil;
+        YMSABRTrack *audioTrack = [YMSABRHelpers restorePartialTrack:audioFmt key:partialKey]
+            ?: [YMSABRHelpers makeTrack:audioFmt extension:@"m4a" key:partialKey];
+        BOOL resumed = videoTrack.lastSequence > 0 || audioTrack.lastSequence > 0;
+        if (resumed)
+            [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                @"SABR resume %@ at video seq %llu / audio seq %llu", videoID,
+                videoTrack.lastSequence, audioTrack.lastSequence]];
         // Ordered [video?, audio]; `mainTrack` (video when present, else audio)
         // drives player_time, matching the reference.
         NSArray<YMSABRTrack *> *trackList = wantVideo ? @[videoTrack, audioTrack] : @[audioTrack];
@@ -815,7 +907,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         __block BOOL finished = NO;
         __block int resyncs = 0;        // consecutive new sessions without progress
         __block int rnBase = 0;         // requestCount when the current session started
-        __block BOOL reportHeld = NO;   // next request reports everything already written
+        __block BOOL reportHeld = resumed;   // first request reports everything already held
         __block NSURL *currentURL = fresh ? nil : gCapURL;
         // Recursive loop across async callbacks: hold the block in a heap box and
         // recurse through it (a direct capture is an ARC retain-cycle error);
@@ -827,9 +919,18 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             finished = YES;
             [box removeAllObjects];
             for (YMSABRTrack *t in trackList) [t.handle closeFile];
-            if (err) { // failed/cancelled → don't leave partial files behind
-                for (YMSABRTrack *t in trackList) [[NSFileManager defaultManager] removeItemAtURL:t.fileURL error:nil];
+            if ([err isEqualToString:@"cancelled"]) {
+                // User cancel is the only error that discards partials.
+                [YMSABRHelpers clearPartialState:partialKey deleteFiles:YES];
+                if (!partialKey.length)
+                    for (YMSABRTrack *t in trackList) [[NSFileManager defaultManager] removeItemAtURL:t.fileURL error:nil];
+            } else if (err) {
+                // Network/server failure: keep segments + state for resume.
+                [YMSABRHelpers savePartialState:partialKey tracks:trackList];
             }
+            // Success keeps the state too: if the mux then fails, a retry
+            // finds complete tracks and goes straight back to muxing. The
+            // mux success path clears it (YMDownload).
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (err) completion(nil, nil, err);
                 else completion(videoTrack.fileURL, audioTrack.fileURL, nil);
@@ -921,6 +1022,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     }
                     if (redirect.length) { if (fresh) sessionURL = redirect; else currentURL = [NSURL URLWithString:redirect] ?: currentURL; }
 
+                    [YMSABRHelpers savePartialState:partialKey tracks:trackList];
                     BOOL allDone = YES; float fracSum = 0; unsigned long long bytesTotal = 0;
                     for (YMSABRTrack *t in trackList) {
                         t.complete = [YMSABRHelpers trackDone:t];
@@ -952,7 +1054,22 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             }];
         };
         box[0] = round;
-        round();
+        // Resumed tracks that already reached their last segment (e.g.
+        // the mux failed last time) finish without another request.
+        BOOL alreadyDone = trackList.count > 0;
+        unsigned long long heldBytes = 0;
+        for (YMSABRTrack *t in trackList) {
+            t.complete = [YMSABRHelpers trackDone:t];
+            if (!t.complete) alreadyDone = NO;
+            heldBytes += t.bytesWritten;
+        }
+        if (resumed && progress) {
+            float frac = mainTrack.endTimeMs
+                ? MIN(1.0f, (float)mainTrack.downloadedMs / (float)mainTrack.endTimeMs) : 0;
+            progress(frac, heldBytes, NO);
+        }
+        if (alreadyDone) finish(nil);
+        else round();
     });
 }
 
@@ -1007,6 +1124,16 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
     dispatch_async([YMSABRHelpers queue], ^{
         NSDictionary *capture = (gCapPlainBody.length && gCapHeaders) ? @{@"body": gCapPlainBody, @"headers": [gCapHeaders copy]} : nil;
         dispatch_async(dispatch_get_main_queue(), ^{ completion(capture); });
+    });
+}
++ (void)clearPartialsForTrackFiles:(NSArray<NSURL *> *)files {
+    dispatch_async([YMSABRHelpers queue], ^{
+        for (NSURL *file in files) {
+            NSString *base = file.lastPathComponent.stringByDeletingPathExtension;
+            NSRange sep = [base rangeOfString:@"_" options:NSBackwardsSearch];
+            if (sep.location == NSNotFound) continue;
+            [YMSABRHelpers clearPartialState:[base substringToIndex:sep.location] deleteFiles:NO];
+        }
     });
 }
 + (void)cancelCurrent {

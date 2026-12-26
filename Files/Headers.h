@@ -1016,6 +1016,8 @@ extern void YMDownloadQueueAddPlaylist(NSArray<NSDictionary *> *videos, NSString
                                        BOOL complete, UIViewController *presenter);
 // Native offline button on a playlist page: starts playlist download, returns YES.
 extern BOOL YMPlaylistDownloadHandleButton(UIView *view);
+// Background terminal notification (BackgroundDownload.x): verified outcome only.
+extern void YMBackgroundDownloadFinished(BOOL success, NSString *message);
 extern NSUInteger YMDownloadQueueCount(void);
 extern void YMDownloadQueuePresent(UIViewController *presenter);
 // Snapshot for the library's active-downloads section. Each entry:
