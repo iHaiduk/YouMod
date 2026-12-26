@@ -927,7 +927,6 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         __block BOOL finished = NO;
         __block int resyncs = 0;        // consecutive new sessions without progress
         __block int rnBase = 0;         // requestCount when the current session started
-        __block BOOL reportHeld = resumed;   // first request reports everything already held
         __block NSURL *currentURL = fresh ? nil : gCapURL;
         // Recursive loop across async callbacks: hold the block in a heap box and
         // recurse through it (a direct capture is an ARC retain-cycle error);
@@ -985,7 +984,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     ss.cookie = nil; [ss.contexts removeAllObjects];
                     ss.protectionStatus = 0; ss.backoffMs = 0;
                     poToken = [YMPlayerResolver poTokenForVideoID:videoID] ?: poToken;
-                    rnBase = requestCount; emptyRounds = 0; reportHeld = YES;
+                    rnBase = requestCount; emptyRounds = 0;
                     callRound();
                 });
             }];
@@ -1012,7 +1011,6 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     [buffered addObject:[YMSABRHelpers encodeBufferedRange:t.format startSeg:t.firstSequence endSeg:t.lastSequence startMs:t.firstStartMs durationMs:t.downloadedMs]];
                 if (t.lastSequence > 0) [selected addObject:[YMSABRHelpers encodeFormatId:t.format]];
             }
-            reportHeld = NO;
             // Drive player_time off the main track's real downloaded total (video
             // when present, else audio) so the playhead pulls segments forward.
             uint64_t driveTime = mainTrack.downloadedMs + driveOffsetMs;
