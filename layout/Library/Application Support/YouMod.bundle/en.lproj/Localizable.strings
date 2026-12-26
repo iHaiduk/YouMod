@@ -319,8 +319,8 @@
 "HIDE_SEARCH_HISTORY_DESC" = "Hide previous search history and suggestions when using the search bar.\nNOTE: Your search history will still be accessible in your other YouTube clients.";
 "HIDE_SPONSOR_BUTTON" = "Hide sponsor button";
 "HIDE_SPONSOR_BUTTON_DESC" = "Hide the sponsor button under the video and in the Shorts overlay.";
-"DEARROW_THUMBNAILS" = "DeArrow thumbnails";
-"DEARROW_THUMBNAILS_DESC" = "Replace video thumbnails with DeArrow thumbnails or random-time screenshots.";
+"DEARROW_THUMBNAILS" = "DeArrow titles and thumbnails";
+"DEARROW_THUMBNAILS_DESC" = "Replace clickbait titles and thumbnails with honest DeArrow ones where available.";
 
 /* Player */
 
@@ -1035,3 +1035,18 @@
 "DUAL_CAPTIONS_MANUAL_POSITION" = "Dragged";
 "DOWNLOAD_STREAMS" = "Parallel download streams";
 "DOWNLOAD_STREAMS_DESC" = "Concurrent segment requests per download. Lower it if downloads fail on your network.";
+
+"SHORTS_IMMERSIVE" = "Immersive Shorts";
+"SHORTS_IMMERSIVE_DESC" = "Hide all navigation around a Short after 2 seconds. Tap the video to bring it back; swiping to the next Short keeps it hidden.";
+"SKIP_SILENCE" = "Skip silence";
+"SKIP_SILENCE_DESC" = "Smoothly speed up quiet parts. Off by default. Uses the HLS player, so maximum quality/HDR may be lower while enabled.";
+"VOLUME_NORMALIZATION" = "Volume normalization";
+"VOLUME_NORMALIZATION_DESC" = "Slowly even out loudness between quiet and loud parts, without sudden jumps. Off by default. Uses the HLS player, so maximum quality/HDR may be lower while enabled.";
+"BOOKMARKS" = "Bookmarks";
+"BOOKMARKS_DESC" = "Saved moments with notes. Add one from the player menu or overlay button.";
+"ADD_BOOKMARK" = "Add bookmark";
+"BOOKMARK_NOTE_PLACEHOLDER" = "Note (optional)";
+"BOOKMARK_EXPORT" = "Export bookmarks";
+"BOOKMARKS_EMPTY" = "No bookmarks yet. Tap the bookmark button in the player to save a moment with a note.";
+"BOOKMARK_EDIT_NOTE" = "Edit note";
+"BOOKMARK_COPY_LINK" = "Copy link with timestamp";
