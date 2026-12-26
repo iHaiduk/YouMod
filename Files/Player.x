@@ -1077,85 +1077,232 @@ static BOOL YMWatchTransitionIsFromShorts(YTWatchController *watchController) {
 - (void)setEnabled:(BOOL)enabled { %orig(IS_ENABLED(HideRelatedVideos) ? NO : enabled); }
 %end
 
+// Playback quality: highest available by default, without Premium.
 // Original codes are from YCQ: https://github.com/PoomSmart/YouChooseQuality/blob/main/Tweak.x
+//
+// Client-side limits removed here:
+//  - "Default" (index 0) on Wi-Fi/cellular used to mean native ABR, which
+//    caps below the best format (and never picks 1080p Premium enhanced
+//    bitrate). Default now means Best; a specific lower quality can still
+//    be picked in YouMod settings or manually in the player. Low Power
+//    Mode keeps its own setting (Default there stays native).
+//  - "Best"/specific targets compared resolution only, so at 1080p the
+//    regular format won over the higher-bitrate Premium variant with the
+//    same resolution. Ties now break by bitrate, then FPS.
+//  - Restricted formats (1080p Premium enhanced bitrate, and any
+//    device-restricted 1440p/2160p) are absent from selectableVideoFormats:
+//    the redesigned selector only adds them back via addRestrictedFormats:
+//    to show them behind a Premium upsell. We merge them into the
+//    selectable list itself (YTSingleVideoController getter below), so
+//    both selectors list them as ordinary selectable options, and the
+//    default constraint can name their qualityLabel for ABR.
+// This is client UI/selection/ABR only: if the server does not serve the
+// enhanced stream to a non-Premium account (format absent, or the stream
+// is refused), no client change can create it.
 static BOOL ymVidQuality_isExternal = NO;
+
 static NSInteger getTargetQualityIndex() {
     if ([NSProcessInfo processInfo].lowPowerModeEnabled) {
         return INTFORVAL(LowPowerQualityIndex);
     }
-    int networkType = [YouModNetworkMonitor networkType];
-    if (networkType == 1) {
-        return INTFORVAL(WifiQualityIndex);
-    } else if (networkType == 2) {
-        return INTFORVAL(CellQualityIndex);
-    }
-    return -1;
+    NSInteger index = [YouModNetworkMonitor networkType] == 2
+        ? INTFORVAL(CellQualityIndex)
+        : INTFORVAL(WifiQualityIndex); // Wi-Fi, wired, or not yet known
+    return index <= 0 ? 1 : index; // Default = Best (see above)
+}
+
+static NSInteger ymQualityResolution(MLFormat *format) {
+    // qualityLabel leads with the resolution ("1080p", "1080p60",
+    // "1080p Premium", "2160p HDR"); fall back to the format itself.
+    NSInteger labelResolution = [format.qualityLabel integerValue];
+    return labelResolution > 0 ? labelResolution : format.singleDimensionResolution;
+}
+
+static BOOL ymFormatIsBetter(MLFormat *candidate, MLFormat *current) {
+    if (current == nil) return YES;
+    NSInteger candidateResolution = ymQualityResolution(candidate);
+    NSInteger currentResolution = ymQualityResolution(current);
+    if (candidateResolution != currentResolution) return candidateResolution > currentResolution;
+    if (candidate.bitrate != current.bitrate) return candidate.bitrate > current.bitrate;
+    return candidate.FPS > current.FPS;
 }
 
 static NSString *getClosestQualityLabel(NSArray<MLFormat *> *videoFormats) {
     NSInteger kQualityIndex = getTargetQualityIndex();
-    if (kQualityIndex <= 0) return nil;
+    if (kQualityIndex <= 0 || videoFormats.count == 0) return nil;
+    NSArray *qualityLabels = @[@"Default", @"Best", @"2160p", @"1440p", @"1080p", @"720p", @"480p", @"360p", @"240p", @"144p"];
+    if (kQualityIndex >= (NSInteger)qualityLabels.count) kQualityIndex = 1;
+    NSInteger targetResolution = kQualityIndex == 1 ? 0 : [qualityLabels[kQualityIndex] integerValue];
 
-    NSString *bestQualityLabel = nil;
-    int highestResolution = 0;
+    MLFormat *best = nil;    // highest overall (Best, or fallback)
+    MLFormat *exact = nil;   // highest-bitrate variant at the target resolution
+    MLFormat *closest = nil; // nearest resolution to the target
     for (MLFormat *format in videoFormats) {
-        int reso = format.singleDimensionResolution;
-        if (reso > highestResolution) {
-            highestResolution = reso;
-            bestQualityLabel = format.qualityLabel;
-        }
-    }
-
-    NSArray *qualityLabels = @[@"Default", bestQualityLabel, @"2160p", @"1440p", @"1080p", @"720p", @"480p", @"360p", @"240p", @"144p"];
-    NSString *qualityLabel = qualityLabels[kQualityIndex];
-
-    if (![qualityLabel isEqualToString:bestQualityLabel]) {
-        BOOL exactMatch = NO;
-        NSString *closestQualityLabel = qualityLabel;
-        for (MLFormat *format in videoFormats) {
-            if ([format.qualityLabel isEqualToString:qualityLabel]) {
-                exactMatch = YES;
-                break;
-            }
-        }
-        if (!exactMatch) {
-            NSInteger bestQualityDifference = NSIntegerMax;
-            for (MLFormat *format in videoFormats) {
-                NSArray *formatComponents = [format.qualityLabel componentsSeparatedByString:@"p"];
-                NSArray *targetComponents = [qualityLabel componentsSeparatedByString:@"p"];
-                if (formatComponents.count == 2) {
-                    NSInteger formatQuality = [formatComponents.firstObject integerValue];
-                    NSInteger targetQuality = [targetComponents.firstObject integerValue];
-                    NSInteger difference = labs(formatQuality - targetQuality);
-                    if (difference < bestQualityDifference) {
-                        bestQualityDifference = difference;
-                        closestQualityLabel = format.qualityLabel;
-                    }
+        if (![format isKindOfClass:%c(MLFormat)] || format.qualityLabel.length == 0) continue;
+        if ([format respondsToSelector:@selector(isVideo)] && !format.isVideo) continue;
+        // With HDR disabled the ABR format list has HDR stripped
+        // (DisableHDR.x), so an HDR label constraint would match nothing.
+        if (IS_ENABLED(DisablesHDR) && [format.qualityLabel hasSuffix:@" HDR"]) continue;
+        if (ymFormatIsBetter(format, best)) best = format;
+        if (targetResolution > 0) {
+            NSInteger resolution = ymQualityResolution(format);
+            if (resolution == targetResolution && ymFormatIsBetter(format, exact)) exact = format;
+            if (closest == nil) {
+                closest = format;
+            } else {
+                NSInteger difference = labs(resolution - targetResolution);
+                NSInteger closestDifference = labs(ymQualityResolution(closest) - targetResolution);
+                if (difference < closestDifference ||
+                    (difference == closestDifference && ymFormatIsBetter(format, closest))) {
+                    closest = format;
                 }
             }
-            qualityLabel = closestQualityLabel;
         }
     }
-    return qualityLabel;
+    MLFormat *chosen = targetResolution == 0 ? best : (exact ?: closest);
+    return chosen.qualityLabel;
 }
 
 static MLQuickMenuVideoQualitySettingFormatConstraint *getConstraint(NSString *qualityLabel) {
     return [[%c(MLQuickMenuVideoQualitySettingFormatConstraint) alloc] initWithVideoQualitySetting:3 formatSelectionReason:2 qualityLabel:qualityLabel];
 }
 
+static NSArray<MLFormat *> *ymDedupedFormats(NSArray<MLFormat *> *formats) {
+    NSMutableArray<MLFormat *> *deduped = [NSMutableArray arrayWithCapacity:formats.count];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (MLFormat *format in formats) {
+        NSString *key = [format isKindOfClass:%c(MLFormat)]
+            ? [NSString stringWithFormat:@"%d|%@", format.itag, format.qualityLabel ?: @""]
+            : [NSString stringWithFormat:@"%p", format];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [deduped addObject:format];
+    }
+    return deduped;
+}
+
+// Selectable formats plus the restricted ones the redesigned selector
+// would otherwise only show behind the Premium upsell. `video` is the
+// object the quality controllers keep in _video (a YTSingleVideoController
+// in the classic-picker path). Any mismatch falls back to the original
+// list untouched.
+static NSArray<MLFormat *> *ymFormatsIncludingRestricted(NSArray<MLFormat *> *formats, id video) {
+    static BOOL merging = NO;
+    if (formats.count == 0 || video == nil || merging) return formats;
+    merging = YES;
+    NSArray<MLFormat *> *merged = nil;
+    @try {
+        YTVideoQualitySwitchRedesignedController *controller =
+            [[%c(YTVideoQualitySwitchRedesignedController) alloc] initWithServiceRegistryScope:nil parentResponder:nil];
+        [controller setValue:video forKey:@"_video"];
+        NSArray *candidate = [controller addRestrictedFormats:formats];
+        if ([candidate isKindOfClass:NSArray.class] && candidate.count >= formats.count) {
+            BOOL sane = YES;
+            for (id format in candidate) {
+                if (![format isKindOfClass:%c(MLFormat)] || [format qualityLabel].length == 0) { sane = NO; break; }
+            }
+            if (sane) merged = ymDedupedFormats(candidate);
+        }
+    } @catch (id exception) {
+        merged = nil;
+    }
+    merging = NO;
+    return merged ?: formats;
+}
+
+static id ymVideoObjectForOwner(id owner) {
+    for (NSString *key in @[@"_video", @"video"]) {
+        @try {
+            id video = [owner valueForKey:key];
+            if (video != nil && video != owner) return video;
+        } @catch (id exception) {
+        }
+    }
+    return nil;
+}
+
+// Per-video quality state: the constraint we applied (so a later manual
+// or native change is not stomped when the format list refreshes), and
+// the videos where the user picked a quality by hand. A manual pick is
+// respected until the next video (new owner/video objects).
+static NSMapTable *ymQualityAppliedState() {
+    static NSMapTable *state;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ state = [NSMapTable weakToStrongObjectsMapTable]; });
+    return state;
+}
+
+static NSHashTable *ymQualityManualVideos() {
+    static NSHashTable *manual;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ manual = [NSHashTable weakObjectsHashTable]; });
+    return manual;
+}
+
+static void ymMarkManualQualitySelection(id singleVideo) {
+    if (singleVideo == nil) return;
+    @synchronized (ymQualityManualVideos()) {
+        [ymQualityManualVideos() addObject:singleVideo];
+        if ([singleVideo respondsToSelector:@selector(playerItem)] && [singleVideo playerItem] != nil) {
+            [ymQualityManualVideos() addObject:[singleVideo playerItem]];
+        }
+        for (NSString *key in @[@"singleVideo", @"videoData"]) {
+            @try {
+                id video = [singleVideo valueForKey:key];
+                if (video != nil) [ymQualityManualVideos() addObject:video];
+            } @catch (id exception) {
+            }
+        }
+    }
+}
+
+static BOOL ymIsManualQualitySelection(id owner) {
+    @synchronized (ymQualityManualVideos()) {
+        if ([ymQualityManualVideos() containsObject:owner]) return YES;
+        id video = ymVideoObjectForOwner(owner);
+        return video != nil && [ymQualityManualVideos() containsObject:video];
+    }
+}
+
+static void ymApplyTargetQuality(id owner, NSArray<MLFormat *> *formats) {
+    if (owner == nil || formats.count == 0 || ymIsManualQualitySelection(owner)) return;
+    NSString *qualityLabel = getClosestQualityLabel(ymFormatsIncludingRestricted(formats, ymVideoObjectForOwner(owner)));
+    if (qualityLabel.length == 0) return;
+    @synchronized (ymQualityAppliedState()) {
+        NSMutableDictionary *state = [ymQualityAppliedState() objectForKey:owner];
+        id currentConstraint = [owner respondsToSelector:@selector(videoFormatConstraint)]
+            ? [owner videoFormatConstraint] : nil;
+        if (state != nil) {
+            if ([state[@"label"] isEqualToString:qualityLabel]) return;
+            // We applied once and something else replaced our constraint:
+            // a manual/native choice for this video. Respect it instead
+            // of re-applying on every format-list refresh. (A higher
+            // label arriving before any manual pick still upgrades,
+            // because our constraint is still the current one.)
+            if (currentConstraint != nil && currentConstraint != state[@"constraint"]) return;
+        }
+        MLQuickMenuVideoQualitySettingFormatConstraint *constraint = getConstraint(qualityLabel);
+        [owner setVideoFormatConstraint:constraint];
+        if (state == nil) {
+            state = [NSMutableDictionary dictionary];
+            [ymQualityAppliedState() setObject:state forKey:owner];
+        }
+        state[@"label"] = qualityLabel;
+        state[@"constraint"] = constraint;
+    }
+}
+
 %hook MLHAMPlayerItem
 - (void)onSelectableVideoFormats:(NSArray <MLFormat *> *)formats {
     %orig;
-    NSString *qualityLabel = getClosestQualityLabel(formats);
-    if (qualityLabel) self.videoFormatConstraint = getConstraint(qualityLabel);
+    ymApplyTargetQuality(self, formats);
 }
 %end
 
 %hook MLAVPlayer
 - (void)streamSelectorHasSelectableVideoFormats:(NSArray <MLFormat *> *)formats {
     %orig;
-    NSString *qualityLabel = getClosestQualityLabel(formats);
-    if (qualityLabel) self.videoFormatConstraint = getConstraint(qualityLabel);
+    ymApplyTargetQuality(self, formats);
 }
 %end
 
@@ -1166,14 +1313,56 @@ static MLQuickMenuVideoQualitySettingFormatConstraint *getConstraint(NSString *q
     if (ymVidQuality_isExternal != multipleScreens) {
         ymVidQuality_isExternal = multipleScreens;
         MLAVPlayer *player = (MLAVPlayer *)self.delegate;
-        NSString *qualityLabel = getClosestQualityLabel([player selectableVideoFormats]);
-        if (qualityLabel) player.videoFormatConstraint = getConstraint(qualityLabel);
+        if (player != nil) ymApplyTargetQuality(player, [player selectableVideoFormats]);
     }
+}
+%end
+
+// Manual picks in either selector: remember them so the default above
+// does not override the user for this video. For a restricted
+// (Premium enhanced-bitrate) format, re-assert the constraint after the
+// original handler in case it downgrades or ignores the pick instead of
+// applying it; the overlay quality label hook (OverlayButtons.x) still
+// runs through %orig. If the upsell intercepts the tap before this
+// callback, the merged selectable list above is what makes the option
+// an ordinary selectable row in the first place.
+static void ymHandleManualQualitySelection(id singleVideo, MLFormat *format) {
+    ymMarkManualQualitySelection(singleVideo);
+    if (format == nil || ![format.qualityLabel containsString:@"Premium"]) return;
+    MLQuickMenuVideoQualitySettingFormatConstraint *constraint = getConstraint(format.qualityLabel);
+    if ([singleVideo respondsToSelector:@selector(setVideoFormatConstraint:)]) {
+        [singleVideo setVideoFormatConstraint:constraint];
+    }
+    if ([singleVideo respondsToSelector:@selector(playerItem)] && [singleVideo playerItem] != nil) {
+        [[singleVideo playerItem] setVideoFormatConstraint:constraint];
+    }
+}
+
+%hook YTVideoQualitySwitchOriginalController
+- (void)singleVideo:(id)singleVideo didSelectVideoFormat:(MLFormat *)format {
+    %orig;
+    ymHandleManualQualitySelection(singleVideo, format);
+}
+%end
+
+%hook YTVideoQualitySwitchRedesignedController
+- (void)singleVideo:(id)singleVideo didSelectVideoFormat:(MLFormat *)format {
+    %orig;
+    ymHandleManualQualitySelection(singleVideo, format);
 }
 %end
 
 %hook YTSingleVideoController
 %property (nonatomic, strong) MLHAMPlayerItem *ymAutoCaptionAppliedItem;
+// Restricted formats (1080p Premium enhanced bitrate, restricted
+// 1440p/2160p) join the selectable list, so both quality selectors
+// offer them as ordinary options instead of a Premium upsell, and the
+// default-quality constraint can target them. Shorts uses the same
+// selectable-format mechanism and gets the same list; nothing is
+// removed, so its picker keeps working.
+- (NSArray <MLFormat *> *)selectableVideoFormats {
+    return ymFormatsIncludingRestricted(%orig, self);
+}
 - (void)playerItem:(id)item availableCaptionTracksDidChange:(id)change {
     %orig;
     if (INTFORVAL(CaptionTrack) != 0) [self YouModAutoCaptions];
@@ -1228,7 +1417,7 @@ static MLQuickMenuVideoQualitySettingFormatConstraint *getConstraint(NSString *q
 - (void)setUserSelectableFormats:(NSArray <MLFormat *> *)formats {
     if (self.redesignedController == nil) self.redesignedController = [[%c(YTVideoQualitySwitchRedesignedController) alloc] initWithServiceRegistryScope:nil parentResponder:nil];
     [self.redesignedController setValue:[self valueForKey:@"_video"] forKey:@"_video"];
-    NSArray <MLFormat *> *newFormats = [self.redesignedController addRestrictedFormats:formats];
+    NSArray <MLFormat *> *newFormats = ymDedupedFormats([self.redesignedController addRestrictedFormats:formats]);
     %orig(newFormats);
 }
 - (void)dealloc {
@@ -2102,9 +2291,7 @@ void YouModRemoveFullscreenActionsButtons(YTELMViewController *controller) {
         if (IS_ENABLED(GestureControls) && IS_ENABLED(FakeBrightness) && alpha > 0.001f) YMFakeDimApply(alpha);
     });
     YouModConfigureRemoteSkipCommands();
-    if (INTFORVAL(WifiQualityIndex) != 0 || INTFORVAL(CellQualityIndex) != 0) {
-        [YouModNetworkMonitor startMonitoring];
-    }
+    [YouModNetworkMonitor startMonitoring];
     if (IS_ENABLED(OldQualityPicker)) {
         %init(OldVideoQuality);
     }

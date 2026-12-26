@@ -325,10 +325,10 @@
 /* Player */
 
 "QUALITY_WIFI" = "Playback quality on WiFi";
-"QUALITY_WIFI_DESC" = "Automatically applies the selected quality when streaming over Wi-Fi.";
+"QUALITY_WIFI_DESC" = "Automatically applies the selected quality when streaming over Wi-Fi. Default and Best use the highest available quality, including 1080p Premium enhanced bitrate where the video offers it.";
 "BEST" = "Best";
 "QUALITY_CELLULAR" = "Playback quality on Cellular";
-"QUALITY_CELLULAR_DESC" = "Automatically applies the selected quality when streaming over mobile data.";
+"QUALITY_CELLULAR_DESC" = "Automatically applies the selected quality when streaming over mobile data. Default and Best use the highest available quality, including 1080p Premium enhanced bitrate where the video offers it; pick a lower quality to save data.";
 "QUALITY_LOW_POWER" = "Playback quality on Power saver mode";
 "QUALITY_LOW_POWER_DESC" = "Automatically applies the selected quality when when Low power mode is enabled on your device.";
 "DISABLES_HDR" = "Disable HDR";
