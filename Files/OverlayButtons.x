@@ -886,9 +886,7 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
         return YMIsOverlayButtonEnabled(@"caption.video");
     };
     caption.onTap = ^(YTPlayerViewController *player, YTQTMButton *button) {
-        YTMainAppVideoPlayerOverlayViewController *c = [player activeVideoPlayerOverlay];
-        YTFormat3CaptionViewController *cvc = [c valueForKey:@"_captionOverlayViewController"];
-        [YMOverlayHelpers showTranscript:cvc];
+        YMDualCaptionsPresentMenu(player, button);
     };
     YMRegisterOverlayButton(caption);
     YMOverlayButtonSpec *sleep = [[YMOverlayButtonSpec alloc] init];

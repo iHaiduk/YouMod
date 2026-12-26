@@ -928,3 +928,18 @@
 "BACKGROUND_DOWNLOAD" = "Download in background";
 "BACKGROUND_DOWNLOAD_DESC" = "Keeps downloads running when the app is backgrounded or the screen is locked, and restores the queue after a restart.";
 "DOWNLOAD_QUEUE_RESTORED" = "Download queue restored";
+
+"DUAL_CAPTIONS_CENTER" = "Center";
+"DUAL_CAPTIONS_BACKGROUND" = "Second row background";
+"DUAL_CAPTIONS_BG_NONE" = "None";
+"DUAL_CAPTIONS_BG_TRANSLUCENT" = "Translucent";
+"DUAL_CAPTIONS_BG_DARK" = "Dark";
+"DUAL_CAPTIONS_TURN_ON" = "Turn dual captions on";
+"DUAL_CAPTIONS_TURN_OFF" = "Turn dual captions off";
+"DUAL_CAPTIONS_ORIGINAL" = "Original track";
+"DUAL_CAPTIONS_ORIGINAL_OFF" = "Original track: off";
+"DUAL_CAPTIONS_SMALLER" = "Text smaller";
+"DUAL_CAPTIONS_BIGGER" = "Text bigger";
+"DUAL_CAPTIONS_TRANSCRIPT" = "Show transcript";
+"LIBRARY_CONVERTING" = "Preparing for playback…";
+"LIBRARY_PLAYBACK_FAILED" = "Could not prepare this file for in-app playback";

@@ -16,7 +16,20 @@
 @implementation YMDualCue
 @end
 
+@interface YMDualCaptionLabel : UILabel
+@end
+@implementation YMDualCaptionLabel
+- (void)drawTextInRect:(CGRect)rect {
+    [super drawTextInRect:UIEdgeInsetsInsetRect(rect, UIEdgeInsetsMake(3, 8, 3, 8))];
+}
+- (CGSize)intrinsicContentSize {
+    CGSize size = [super intrinsicContentSize];
+    return CGSizeMake(size.width + 16, size.height + 6);
+}
+@end
+
 static UILabel *YMDualLabel;
+static NSArray<NSLayoutConstraint *> *YMDualConstraints;
 static NSArray<YMDualCue *> *YMDualCues;
 static NSString *YMDualVideoID;
 static NSString *YMDualTargetLang;
@@ -131,14 +144,49 @@ static void YMDualFetch(YTPlayerViewController *player) {
     }] resume];
 }
 
+static void YMDualApplyStyle(void) {
+    if (!YMDualLabel) return;
+    // One-time migration: the first version defaulted to a large bold row;
+    // reset anyone still on that default to the compact style.
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (![defaults boolForKey:@"YouModDualCaptionStyleV2"]) {
+        [defaults setBool:YES forKey:@"YouModDualCaptionStyleV2"];
+        if ([defaults floatForKey:DualCaptionSize] == 0 || [defaults floatForKey:DualCaptionSize] == 17)
+            [defaults setFloat:13 forKey:DualCaptionSize];
+        if ([defaults objectForKey:DualCaptionBackground] == nil)
+            [defaults setInteger:1 forKey:DualCaptionBackground];
+    }
+    CGFloat size = [defaults floatForKey:DualCaptionSize];
+    if (size < 10 || size > 24) size = 13;
+    YMDualLabel.font = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+    NSInteger background = [defaults objectForKey:DualCaptionBackground]
+        ? [defaults integerForKey:DualCaptionBackground] : 1;
+    switch (background) {
+        case 0:
+            YMDualLabel.backgroundColor = [UIColor clearColor];
+            YMDualLabel.layer.shadowColor = [UIColor blackColor].CGColor;
+            YMDualLabel.layer.shadowOpacity = 0.9;
+            YMDualLabel.layer.shadowRadius = 2;
+            YMDualLabel.layer.shadowOffset = CGSizeMake(0, 1);
+            break;
+        case 2:
+            YMDualLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.8];
+            YMDualLabel.layer.shadowOpacity = 0;
+            break;
+        default:
+            YMDualLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+            YMDualLabel.layer.shadowOpacity = 0;
+            break;
+    }
+}
+
 static void YMDualEnsureLabel(UIView *playerView) {
     if (!playerView) return;
     if (!YMDualLabel) {
-        YMDualLabel = [UILabel new];
+        YMDualLabel = [YMDualCaptionLabel new];
         YMDualLabel.numberOfLines = 0;
         YMDualLabel.textAlignment = NSTextAlignmentCenter;
         YMDualLabel.textColor = [UIColor whiteColor];
-        YMDualLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.65];
         YMDualLabel.layer.cornerRadius = 6;
         YMDualLabel.layer.masksToBounds = YES;
         YMDualLabel.userInteractionEnabled = NO;
@@ -148,22 +196,155 @@ static void YMDualEnsureLabel(UIView *playerView) {
     if (YMDualLabel.superview != playerView) {
         [YMDualLabel removeFromSuperview];
         [playerView addSubview:YMDualLabel];
-        BOOL top = INTFORVAL(DualCaptionPosition) == 1;
+        YMDualConstraints = nil; // force re-layout below
+    }
+    // Rebuild constraints every time the position pref may have changed;
+    // cheap enough at tick rate because we only rebuild on change.
+    NSInteger position = INTFORVAL(DualCaptionPosition);
+    static NSInteger lastPosition = -1;
+    static __weak UIView *lastPlayerView = nil;
+    if (!YMDualConstraints || position != lastPosition || lastPlayerView != playerView) {
+        lastPosition = position;
+        lastPlayerView = playerView;
+        [NSLayoutConstraint deactivateConstraints:YMDualConstraints ?: @[]];
         NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithObjects:
             [YMDualLabel.centerXAnchor constraintEqualToAnchor:playerView.centerXAnchor],
             [YMDualLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:playerView.leadingAnchor constant:12],
             [YMDualLabel.trailingAnchor constraintLessThanOrEqualToAnchor:playerView.trailingAnchor constant:-12],
+            [YMDualLabel.widthAnchor constraintLessThanOrEqualToAnchor:playerView.widthAnchor multiplier:0.92],
             nil];
-        // Above the native caption row, clear of the seekbar; or pinned to the top.
-        [constraints addObject:top
-            ? [YMDualLabel.topAnchor constraintEqualToAnchor:playerView.topAnchor constant:16]
-            : [YMDualLabel.bottomAnchor constraintEqualToAnchor:playerView.bottomAnchor constant:-72]];
+        switch (position) {
+            case 1: // top, clear of the overlay button row
+                [constraints addObject:[YMDualLabel.topAnchor constraintEqualToAnchor:playerView.topAnchor constant:54]];
+                break;
+            case 2: // center (explicit choice only)
+                [constraints addObject:[YMDualLabel.centerYAnchor constraintEqualToAnchor:playerView.centerYAnchor]];
+                break;
+            default: // above the native caption row, clear of the seekbar
+                [constraints addObject:[YMDualLabel.bottomAnchor constraintEqualToAnchor:playerView.bottomAnchor constant:-64]];
+                break;
+        }
+        YMDualConstraints = constraints;
         [NSLayoutConstraint activateConstraints:constraints];
     }
-    CGFloat size = [[NSUserDefaults standardUserDefaults] floatForKey:DualCaptionSize];
-    if (size < 10 || size > 32) size = 17;
-    YMDualLabel.font = [UIFont boldSystemFontOfSize:size];
+    YMDualApplyStyle();
     [playerView bringSubviewToFront:YMDualLabel];
+}
+
+#pragma mark - In-player menu
+
+static void YMDualRefresh(YTPlayerViewController *player) {
+    YMDualReset();
+    if (IS_ENABLED(DualCaptions)) YMDualFetch(player);
+}
+
+void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceView) {
+    UIViewController *presenter = sourceView._viewControllerForAncestor ?: (UIViewController *)player;
+    if (!presenter) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL enabled = IS_ENABLED(DualCaptions);
+    NSString *target = YMDualTargetLanguage();
+
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:LOC(@"DUAL_CAPTIONS")
+                                                                  message:nil
+                                                           preferredStyle:UIAlertControllerStyleActionSheet];
+    [menu addAction:[UIAlertAction actionWithTitle:enabled ? LOC(@"DUAL_CAPTIONS_TURN_OFF") : LOC(@"DUAL_CAPTIONS_TURN_ON")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        [defaults setBool:!enabled forKey:DualCaptions];
+        YMDualRefresh(player);
+    }]];
+
+    // Translation language (second row)
+    NSArray<NSString *> *languages = @[@"ru", @"en", @"uk", @"es", @"de", @"fr", @"pt", @"it", @"ja", @"ko", @"zh", @"ar", @"tr", @"pl"];
+    for (NSString *code in languages) {
+        NSString *name = [[NSLocale currentLocale] localizedStringForLanguageCode:code] ?: code;
+        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_LANG"), name,
+                           [code isEqualToString:target] ? @" ✓" : @""];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [YMLanguageStore saveCodes:@[code] forKey:DualCaptionLangs];
+            [defaults setBool:YES forKey:DualCaptions];
+            YMDualRefresh(player);
+        }]];
+    }
+
+    // Original track (native row)
+    NSArray *nativeTracks = nil;
+    id activeTrack = nil;
+    @try {
+        nativeTracks = [player.activeVideo availableCaptionTracks];
+        activeTrack = [player.activeVideo activeCaptionTrack];
+    } @catch (id ex) {}
+    for (id track in nativeTracks) {
+        NSString *code = nil;
+        @try { code = [track languageCode]; } @catch (id ex) {}
+        if (code.length == 0) continue;
+        NSString *name = [[NSLocale currentLocale] localizedStringForLanguageCode:code] ?: code;
+        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_ORIGINAL"), name,
+                           track == activeTrack ? @" ✓" : @""];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            @try { [player.activeVideo setActiveCaptionTrack:track source:0]; } @catch (id ex) {}
+        }]];
+    }
+    if (nativeTracks.count > 0) {
+        [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_ORIGINAL_OFF")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            @try { [player.activeVideo setActiveCaptionTrack:nil source:0]; } @catch (id ex) {}
+        }]];
+    }
+
+    // Position / background / size, applied live and saved to the same prefs
+    NSArray<NSString *> *positions = @[LOC(@"DUAL_CAPTIONS_ABOVE"), LOC(@"DUAL_CAPTIONS_TOP"), LOC(@"DUAL_CAPTIONS_CENTER")];
+    for (NSInteger i = 0; i < (NSInteger)positions.count; i++) {
+        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_POSITION"), positions[i],
+                           INTFORVAL(DualCaptionPosition) == i ? @" ✓" : @""];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [defaults setInteger:i forKey:DualCaptionPosition];
+        }]];
+    }
+    NSArray<NSString *> *backgrounds = @[LOC(@"DUAL_CAPTIONS_BG_NONE"), LOC(@"DUAL_CAPTIONS_BG_TRANSLUCENT"), LOC(@"DUAL_CAPTIONS_BG_DARK")];
+    NSInteger currentBackground = [defaults objectForKey:DualCaptionBackground]
+        ? [defaults integerForKey:DualCaptionBackground] : 1;
+    for (NSInteger i = 0; i < (NSInteger)backgrounds.count; i++) {
+        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_BACKGROUND"), backgrounds[i],
+                           currentBackground == i ? @" ✓" : @""];
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [defaults setInteger:i forKey:DualCaptionBackground];
+            YMDualApplyStyle();
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_SMALLER") style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        CGFloat size = [defaults floatForKey:DualCaptionSize];
+        if (size < 10 || size > 24) size = 13;
+        [defaults setFloat:MAX(10, size - 1) forKey:DualCaptionSize];
+        YMDualApplyStyle();
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_BIGGER") style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        CGFloat size = [defaults floatForKey:DualCaptionSize];
+        if (size < 10 || size > 24) size = 13;
+        [defaults setFloat:MIN(24, size + 1) forKey:DualCaptionSize];
+        YMDualApplyStyle();
+    }]];
+
+    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_TRANSCRIPT") style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        @try {
+            id overlay = [player activeVideoPlayerOverlay];
+            id cvc = [overlay valueForKey:@"_captionOverlayViewController"];
+            if (cvc) [YMOverlayHelpers showTranscript:cvc];
+        } @catch (id ex) {}
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.sourceView = sourceView;
+    menu.popoverPresentationController.sourceRect = sourceView.bounds;
+    [presenter presentViewController:menu animated:YES completion:nil];
 }
 
 static void YMDualTick(YTPlayerViewController *player) {

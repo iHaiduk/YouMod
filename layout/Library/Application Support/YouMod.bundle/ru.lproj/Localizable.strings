@@ -926,3 +926,18 @@
 "BACKGROUND_DOWNLOAD" = "Скачивание в фоне";
 "BACKGROUND_DOWNLOAD_DESC" = "Загрузки продолжаются при сворачивании приложения и блокировке экрана, очередь восстанавливается после перезапуска.";
 "DOWNLOAD_QUEUE_RESTORED" = "Очередь загрузок восстановлена";
+
+"DUAL_CAPTIONS_CENTER" = "По центру";
+"DUAL_CAPTIONS_BACKGROUND" = "Фон второго ряда";
+"DUAL_CAPTIONS_BG_NONE" = "Без фона";
+"DUAL_CAPTIONS_BG_TRANSLUCENT" = "Полупрозрачный";
+"DUAL_CAPTIONS_BG_DARK" = "Тёмный";
+"DUAL_CAPTIONS_TURN_ON" = "Включить двойные субтитры";
+"DUAL_CAPTIONS_TURN_OFF" = "Выключить двойные субтитры";
+"DUAL_CAPTIONS_ORIGINAL" = "Дорожка оригинала";
+"DUAL_CAPTIONS_ORIGINAL_OFF" = "Дорожка оригинала: выкл";
+"DUAL_CAPTIONS_SMALLER" = "Текст мельче";
+"DUAL_CAPTIONS_BIGGER" = "Текст крупнее";
+"DUAL_CAPTIONS_TRANSCRIPT" = "Показать транскрипт";
+"LIBRARY_CONVERTING" = "Готовим к воспроизведению…";
+"LIBRARY_PLAYBACK_FAILED" = "Не удалось подготовить файл к воспроизведению в приложении";

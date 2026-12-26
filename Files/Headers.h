@@ -335,8 +335,10 @@
 #define DualCaptions @"YouModDualCaptions"
 #define DualCaptionLangs @"YouModDualCaptionLangs"
 #define DualCaptionSize @"YouModDualCaptionSize"
-// 0 = above the native captions, 1 = top of the player
+// 0 = above the native captions, 1 = top of the player, 2 = center
 #define DualCaptionPosition @"YouModDualCaptionPosition"
+// 0 = no background, 1 = translucent (default), 2 = dark
+#define DualCaptionBackground @"YouModDualCaptionBackground"
 // Keep downloads running while the app is backgrounded (BackgroundDownload.x)
 #define BackgroundDownload @"YouModBackgroundDownload"
 #define DisablesHDR @"YouModDisablesHDR"
@@ -841,6 +843,8 @@ extern NSArray<YMOverlayButtonSpec *> *YMOrderedOverlayButtons(void);
 extern BOOL YMIsOverlayButtonEnabled(NSString *identifier);
 extern BOOL YMIsOverlayButtonBottom(NSString *identifier);
 extern void YMPushOverlayButtonOrder(id host);
+// Dual captions in-player menu (DualCaptions.x)
+extern void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceView);
 
 // Page pushes and item factories (defined in YouModSettings.x)
 extern YMSettingsItem *YMToggle(NSString *title, NSString *subtitle, NSString *key);
