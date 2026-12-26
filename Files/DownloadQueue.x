@@ -44,9 +44,14 @@ NSDictionary *YMDownloadQueuePreference(YMFormat *video, YMFormat *audio, BOOL a
     return pref;
 }
 
+// Jobs added without the sheet follow the format mode at maximum height
+// within it; a stale saved preference must not resurrect MKV codecs in
+// compatible mode (or cap height below what the mode offers).
 static NSDictionary *YMDefaultPreference(void) {
-    NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kYMQueuePrefKey];
-    return saved ?: @{@"height": @1080, @"vcodec": @"avc1", @"acodec": @"mp4a", @"audioOnly": @NO};
+    if (INTFORVAL(DownloadFormatMode) == 1) {
+        return @{@"height": @4320, @"vcodec": @"av01", @"acodec": @"opus", @"audioOnly": @NO};
+    }
+    return @{@"height": @4320, @"vcodec": @"avc1", @"acodec": @"mp4a", @"audioOnly": @NO};
 }
 
 // Best video for the preference: same codec (else any), tallest not above the

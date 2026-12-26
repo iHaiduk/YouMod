@@ -341,6 +341,8 @@
 #define DualCaptionBackground @"YouModDualCaptionBackground"
 // Keep downloads running while the app is backgrounded (BackgroundDownload.x)
 #define BackgroundDownload @"YouModBackgroundDownload"
+// 0 = compatible MP4/M4A (H.264+AAC, plays immediately, default), 1 = maximum quality MKV/MKA (VP9/AV1+Opus)
+#define DownloadFormatMode @"YouModDownloadFormatMode"
 #define DisablesHDR @"YouModDisablesHDR"
 #define AutoSpeedIndex @"YouModAutoSpeedIndex"
 #define ShortsAutoSpeedIndex @"YouModShortsAutoSpeedIndex"

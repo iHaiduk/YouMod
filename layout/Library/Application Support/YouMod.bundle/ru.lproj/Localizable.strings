@@ -927,6 +927,9 @@
 "DUAL_CAPTIONS_SIZE" = "Размер текста второго ряда";
 "BACKGROUND_DOWNLOAD" = "Скачивание в фоне";
 "BACKGROUND_DOWNLOAD_DESC" = "Загрузки продолжаются при сворачивании приложения и блокировке экрана, очередь восстанавливается после перезапуска.";
+"DOWNLOAD_FORMAT" = "Формат скачивания";
+"DOWNLOAD_FORMAT_COMPATIBLE" = "MP4 (играет сразу)";
+"DOWNLOAD_FORMAT_MAXIMUM" = "Макс. качество (MKV)";
 "DOWNLOAD_QUEUE_RESTORED" = "Очередь загрузок восстановлена";
 
 "DUAL_CAPTIONS_CENTER" = "По центру";

@@ -929,6 +929,9 @@
 "DUAL_CAPTIONS_SIZE" = "Second row text size";
 "BACKGROUND_DOWNLOAD" = "Download in background";
 "BACKGROUND_DOWNLOAD_DESC" = "Keeps downloads running when the app is backgrounded or the screen is locked, and restores the queue after a restart.";
+"DOWNLOAD_FORMAT" = "Download format";
+"DOWNLOAD_FORMAT_COMPATIBLE" = "MP4 (plays immediately)";
+"DOWNLOAD_FORMAT_MAXIMUM" = "Maximum quality (MKV)";
 "DOWNLOAD_QUEUE_RESTORED" = "Download queue restored";
 
 "DUAL_CAPTIONS_CENTER" = "Center";

@@ -73,18 +73,19 @@
     return nil;
 }
 
+// Codec order drives the download sheet's default tab/codec and the queue's
+// fallback. Compatible mode (default) puts H.264/AAC first so downloads are
+// MP4/M4A that play immediately; maximum mode keeps AV1/VP9/Opus (MKV/MKA).
 + (NSArray<NSString *> *)videoCodecPreference {
-    static NSArray<NSString *> *pref = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ pref = @[@"av01", @"vp09", @"avc1"]; });
-    return pref;
+    return INTFORVAL(DownloadFormatMode) == 1
+        ? @[@"av01", @"vp09", @"avc1"]
+        : @[@"avc1", @"vp09", @"av01"];
 }
 
 + (NSArray<NSString *> *)audioCodecPreference {
-    static NSArray<NSString *> *pref = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ pref = @[@"opus", @"mp4a"]; });
-    return pref;
+    return INTFORVAL(DownloadFormatMode) == 1
+        ? @[@"opus", @"mp4a"]
+        : @[@"mp4a", @"opus"];
 }
 
 @end
