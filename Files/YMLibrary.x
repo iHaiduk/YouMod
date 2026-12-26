@@ -1741,7 +1741,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     AVPlayerItem *item = self.player.currentItem;
     AVMediaSelectionGroup *group = item ? [self legibleGroupForItem:item] : nil;
     if (group.options.count > 0) {
-        AVMediaSelectionOption *selected = [item selectedMediaOptionInMediaSelectionGroup:group];
+        AVMediaSelectionOption *selected = [item.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:group];
         UIAction *offAction = [UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SUBTITLES_OFF" fallback:@"Off"]
                                                   image:nil identifier:nil handler:^(__unused UIAction *action) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
