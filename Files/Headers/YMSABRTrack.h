@@ -23,4 +23,8 @@
 @property (nonatomic, assign) BOOL initWritten;
 @property (nonatomic, assign) BOOL complete;
 @property (nonatomic, assign) unsigned long long bytesWritten;
+// Out-of-order segments from parallel rounds, flushed contiguously.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *pendingMedia;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id> *pendingEnds;
+@property (nonatomic, assign) unsigned long long pendingBytes;
 @end

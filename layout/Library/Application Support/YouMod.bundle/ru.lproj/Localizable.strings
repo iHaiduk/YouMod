@@ -1025,3 +1025,5 @@
 "DUAL_CAPTIONS_NOT_SELECTED" = "Не выбрано (выкл)";
 "DUAL_CAPTIONS_RESET_POSITION" = "Сбросить позицию второго ряда";
 "DUAL_CAPTIONS_MANUAL_POSITION" = "Вручную";
+"DOWNLOAD_STREAMS" = "Параллельные потоки скачивания";
+"DOWNLOAD_STREAMS_DESC" = "Одновременные запросы сегментов на одно скачивание. Уменьшите, если скачивания падают на вашей сети.";

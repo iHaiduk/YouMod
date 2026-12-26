@@ -350,6 +350,8 @@
 #define DownloadFormatMode @"YouModDownloadFormatMode"
 // Queued downloads wait for Wi-Fi (a running download is not interrupted)
 #define DownloadWiFiOnly @"YouModDownloadWiFiOnly"
+// Parallel SABR rounds per download (1/4/8/16, default 8)
+#define DownloadStreams @"YouModDownloadStreams"
 #define DisablesHDR @"YouModDisablesHDR"
 #define AutoSpeedIndex @"YouModAutoSpeedIndex"
 #define ShortsAutoSpeedIndex @"YouModShortsAutoSpeedIndex"

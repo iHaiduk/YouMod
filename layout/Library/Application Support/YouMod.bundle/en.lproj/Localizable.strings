@@ -1027,3 +1027,5 @@
 "DUAL_CAPTIONS_NOT_SELECTED" = "Not selected (off)";
 "DUAL_CAPTIONS_RESET_POSITION" = "Reset second-row position";
 "DUAL_CAPTIONS_MANUAL_POSITION" = "Dragged";
+"DOWNLOAD_STREAMS" = "Parallel download streams";
+"DOWNLOAD_STREAMS_DESC" = "Concurrent segment requests per download. Lower it if downloads fail on your network.";

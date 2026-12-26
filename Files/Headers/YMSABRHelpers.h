@@ -75,7 +75,7 @@
 // downloaded duration reaches the total (backup check).
 + (BOOL)trackDone:(YMSABRTrack *)track;
 // Fresh unique temp file per track (per download).
-+ (YMSABRTrack *)makeTrack:(YMSABRFormat *)fmt extension:(NSString *)ext;
++ (YMSABRTrack *)makeTrack:(YMSABRFormat *)fmt extension:(NSString *)ext key:(NSString *)key;
 // Orchestrator: download the video + audio itags together until each track
 // reaches its last segment, then `completion(videoURL, audioURL, err)` on the
 // main queue. videoItag == 0 = audio-only (videoURL is nil).

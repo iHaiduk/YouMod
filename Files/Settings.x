@@ -247,6 +247,7 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
             YMToggle(YMLOC(@"DOWNLOAD_MANAGER"), YMLOC(@"DOWNLOAD_MANAGER_DESC"), DownloadManager),
             YMToggle(YMLOC(@"BACKGROUND_DOWNLOAD"), YMLOC(@"BACKGROUND_DOWNLOAD_DESC"), BackgroundDownload),
             [YMToggle(YMLOC(@"DOWNLOAD_WIFI_ONLY"), YMLOC(@"DOWNLOAD_WIFI_ONLY_DESC"), DownloadWiFiOnly) visibleWhenBoolKey:DownloadManager],
+            [YMPicker(YMLOC(@"DOWNLOAD_STREAMS"), YMLOC(@"DOWNLOAD_STREAMS_DESC"), DownloadStreams, (@[@"1", @"4", @"8", @"16"]), 2) visibleWhenBoolKey:DownloadManager],
             [YMTextSegment(YMLOC(@"DOWNLOAD_FORMAT"), DownloadFormatMode, (@[YMLOC(@"DOWNLOAD_FORMAT_COMPATIBLE"), YMLOC(@"DOWNLOAD_FORMAT_MAXIMUM")]), 0) visibleWhenBoolKey:DownloadManager],
             [YMAction(YMLOC(@"DOWNLOAD_STORAGE"), YMDownloadStorageSummary(), ^(UIViewController *vc) {
                 YouModSendToast(YMDownloadStorageSummary());
@@ -598,6 +599,7 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
         DisableHints: @YES,
         PlayQueueWithoutPremium: @YES,
         WifiQualityIndex: @1,
+        DownloadStreams: @2,
         CellQualityIndex: @1,
         RewindSeconds: @10.0,
         ForwardSeconds: @10.0
