@@ -24,6 +24,9 @@
 + (NSString *)pickTitleFromBranding:(NSDictionary *)json;
 + (void)titleForVideoID:(NSString *)videoID completion:(void (^)(NSString *title))completion;
 + (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSDictionary *entry))completion;
++ (void)pumpBrandingQueue;
++ (void)startBrandingRequestForVideoID:(NSString *)videoID;
++ (void)recordFailureForVideoID:(NSString *)videoID retryAfter:(NSTimeInterval)retryAfter;
 + (void)loadImageForVideoID:(NSString *)videoID time:(double)time node:(ELMImageNode *)node;
 + (void)applyImage:(UIImage *)image toNode:(ELMImageNode *)node videoID:(NSString *)videoID;
 @end
@@ -37,6 +40,18 @@ static NSCache<NSString *, UIImage *> *ymDeArrowImages = nil;
 static BOOL ymDeArrowCacheLoaded = NO;
 // videoID -> completions waiting on the one in-flight branding request.
 static NSMutableDictionary<NSString *, NSMutableArray *> *ymDeArrowInFlight = nil;
+// Branding requests are capped so a feed scan naming dozens of videos cannot
+// storm sponsor.ajay.app: at most this many run at once, the rest queue here
+// (in-flight entries above already dedup repeat asks for the same video).
+static const NSUInteger kYMDeArrowMaxConcurrent = 4;
+static NSMutableArray<NSString *> *ymDeArrowQueue = nil;
+static NSUInteger ymDeArrowActive = 0;
+static BOOL ymDeArrowPumpScheduled = NO;
+// videoID -> @{ @"expires": NSNumber, @"attempts": NSNumber } for failed
+// lookups (network error, unexpected status, bad JSON). Without this a
+// failure was retried on every scan/cell reuse; now it backs off
+// exponentially (1 min doubling, capped at 30 min) in memory only.
+static NSMutableDictionary<NSString *, NSDictionary *> *ymDeArrowFailures = nil;
 // No branding requests until this time after a 429 (or 5xx); cached data and
 // the original thumbnail/title are used meanwhile.
 static NSTimeInterval ymDeArrowPausedUntil = 0;
@@ -198,31 +213,77 @@ static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
 }
 
 // One branding request per video at a time, shared by the thumbnail and
-// title paths; concurrent callers queue on the in-flight request.
+// title paths; concurrent callers queue on the in-flight request. Distinct
+// videos queue behind kYMDeArrowMaxConcurrent running requests, and a
+// recently failed video is answered nil from the failure cache instead of
+// being re-asked on every scan.
 + (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSDictionary *entry))completion {
-    BOOL paused = NO;
+    BOOL bail = NO;
     @synchronized (ymDeArrowCache) {
-        paused = NSDate.date.timeIntervalSince1970 < ymDeArrowPausedUntil;
-        if (!paused) {
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        bail = now < ymDeArrowPausedUntil || [ymDeArrowFailures[videoID][@"expires"] doubleValue] > now;
+        if (!bail) {
             NSMutableArray *waiting = ymDeArrowInFlight[videoID];
             if (waiting) {
                 if (completion) [waiting addObject:[completion copy]];
                 return;
             }
             ymDeArrowInFlight[videoID] = completion ? [NSMutableArray arrayWithObject:[completion copy]] : [NSMutableArray array];
+            [ymDeArrowQueue addObject:videoID];
         }
     }
-    if (paused) {
+    if (bail) {
         if (completion) completion(nil);
         return;
     }
+    [self pumpBrandingQueue];
+}
+
++ (void)pumpBrandingQueue {
+    NSMutableArray<NSString *> *toStart = [NSMutableArray array];
+    NSTimeInterval pauseLeft = 0;
+    @synchronized (ymDeArrowCache) {
+        // Queued videos wait out a 429/5xx pause too, not just new asks.
+        pauseLeft = ymDeArrowPausedUntil - NSDate.date.timeIntervalSince1970;
+        if (pauseLeft > 0 && ymDeArrowQueue.count) {
+            if (!ymDeArrowPumpScheduled) {
+                ymDeArrowPumpScheduled = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(pauseLeft * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    @synchronized (ymDeArrowCache) { ymDeArrowPumpScheduled = NO; }
+                    [self pumpBrandingQueue];
+                });
+            }
+            return;
+        }
+        while (ymDeArrowActive < kYMDeArrowMaxConcurrent && ymDeArrowQueue.count) {
+            ymDeArrowActive++;
+            [toStart addObject:ymDeArrowQueue.firstObject];
+            [ymDeArrowQueue removeObjectAtIndex:0];
+        }
+    }
+    for (NSString *videoID in toStart) [self startBrandingRequestForVideoID:videoID];
+}
+
++ (void)recordFailureForVideoID:(NSString *)videoID retryAfter:(NSTimeInterval)retryAfter {
+    @synchronized (ymDeArrowCache) {
+        NSUInteger attempts = [ymDeArrowFailures[videoID][@"attempts"] unsignedIntegerValue] + 1;
+        NSTimeInterval delay = retryAfter > 0 ? retryAfter : MIN(60 * (1 << MIN(attempts - 1, 5)), 30 * 60);
+        ymDeArrowFailures[videoID] = @{ @"expires": @(NSDate.date.timeIntervalSince1970 + delay), @"attempts": @(attempts) };
+    }
+}
+
++ (void)startBrandingRequestForVideoID:(NSString *)videoID {
     NSString *urlStr = [NSString stringWithFormat:@"https://sponsor.ajay.app/api/branding?videoID=%@", videoID];
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:urlStr] completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:urlStr]
+                                              cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                          timeoutInterval:15];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSDictionary *entry = nil;
+        NSTimeInterval retryAfter = 0;
         NSTimeInterval now = NSDate.date.timeIntervalSince1970;
         if (!error) {
             NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-            if (http.statusCode == 200) {
+            if (http.statusCode == 200 && data.length) {
                 NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
                 if ([json isKindOfClass:[NSDictionary class]]) {
                     NSNumber *time = [self pickTimeFromBranding:json];
@@ -238,28 +299,35 @@ static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
                 // No branding exists for this video at all.
                 entry = @{ @"title": @"", @"expires": @(now + 24 * 3600) };
             } else if (http.statusCode == 429 || http.statusCode >= 500) {
-                // Back off instead of retrying into the limit; failures are
-                // not cached, so the lookup retries after the pause.
-                NSTimeInterval pause = http.statusCode == 429 ? 60 : 30;
-                NSString *retryAfter = http.allHeaderFields[@"Retry-After"];
-                if ([retryAfter isKindOfClass:[NSString class]] && retryAfter.doubleValue > 0) {
-                    pause = MIN(retryAfter.doubleValue, 600);
+                // Back off instead of retrying into the limit, globally and
+                // for this video (failure cache below).
+                retryAfter = http.statusCode == 429 ? 60 : 30;
+                NSString *header = http.allHeaderFields[@"Retry-After"];
+                if ([header isKindOfClass:[NSString class]] && header.doubleValue > 0) {
+                    retryAfter = MIN(header.doubleValue, 600);
                 }
                 @synchronized (ymDeArrowCache) {
-                    ymDeArrowPausedUntil = MAX(ymDeArrowPausedUntil, now + pause);
+                    ymDeArrowPausedUntil = MAX(ymDeArrowPausedUntil, now + retryAfter);
                 }
             }
-            // Other failures are not cached so the lookup retries later.
         }
+        // Any failure (network, unexpected status, unparsable 200) is cached
+        // with backoff so scans/cell reuse do not re-ask immediately.
+        if (!entry) [self recordFailureForVideoID:videoID retryAfter:retryAfter];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSArray *waiting;
             @synchronized (ymDeArrowCache) {
-                if (entry) ymDeArrowCache[videoID] = entry;
+                if (entry) {
+                    ymDeArrowCache[videoID] = entry;
+                    [ymDeArrowFailures removeObjectForKey:videoID];
+                }
                 waiting = ymDeArrowInFlight[videoID];
                 [ymDeArrowInFlight removeObjectForKey:videoID];
+                if (ymDeArrowActive > 0) ymDeArrowActive--;
             }
             if (entry) [self scheduleCacheSave];
             for (void (^waiter)(NSDictionary *) in waiting) waiter(entry);
+            [self pumpBrandingQueue];
         });
     }];
     [task resume];
@@ -319,6 +387,8 @@ static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
 %ctor {
     ymDeArrowCache = [NSMutableDictionary dictionary];
     ymDeArrowInFlight = [NSMutableDictionary dictionary];
+    ymDeArrowQueue = [NSMutableArray array];
+    ymDeArrowFailures = [NSMutableDictionary dictionary];
     // No countLimit: NSCache still evicts automatically under memory pressure.
     ymDeArrowImages = [NSCache new];
 }

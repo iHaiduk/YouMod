@@ -3,6 +3,12 @@
 
 #import "Headers.h"
 
+// YMDownload.x: dual-caption plan against a known track list, and
+// sidecar cleanup for the duplicate-replace path below.
+extern NSArray<YMCaptionTrack *> *YMDownloadCaptionPlanWithAvailableTracks(
+    NSArray<YMCaptionTrack *> *selected, NSArray<YMCaptionTrack *> *availableTracks);
+extern void YMDeleteSidecarCaptionsForVideoURL(NSURL *videoURL);
+
 static NSString *YMQLoc(NSString *key, NSString *fallback) {
     NSString *s = LOC(key);
     return (s.length == 0 || [s isEqualToString:key]) ? fallback : s;
@@ -144,6 +150,33 @@ static NSURL *YMBestThumbnail(id playerData) {
         if (u && px >= maxPx) { maxPx = px; best = u; }
     }
     return best ? [NSURL URLWithString:best] : nil;
+}
+
+// Caption tracks of a resolved player response, same renderer chain
+// YMCaptionTracksFromPlayer reads off the playing video. Lets a queued
+// or playlist job plan its dual-caption sidecars at start time, when
+// the playing video is some other video. Empty on any shape mismatch:
+// the plan then falls back to the sheet-selected tracks only.
+static NSArray<YMCaptionTrack *> *YMCaptionTracksFromResponse(id response) {
+    NSMutableArray<YMCaptionTrack *> *out = [NSMutableArray array];
+    @try {
+        id playerData = [response respondsToSelector:@selector(playerData)] ? [response playerData] : response;
+        id tracklist = [[[playerData valueForKey:@"captions"] valueForKey:@"playerCaptionsTracklistRenderer"] valueForKey:@"captionTracksArray"];
+        for (id track in tracklist) {
+            NSString *baseURL = [track valueForKey:@"baseURL"];
+            if (![baseURL isKindOfClass:[NSString class]] || baseURL.length == 0) continue;
+            YMCaptionTrack *t = [YMCaptionTrack new];
+            t.languageCode = [track valueForKey:@"languageCode"];
+            id name = [track valueForKey:@"name"];
+            // dropdownOptionTitle exists on 20.x only; 19.x would throw.
+            NSString *title = [name respondsToSelector:@selector(dropdownOptionTitle)]
+                ? [name dropdownOptionTitle] : [name stringWithFormattingRemoved];
+            t.name = title ?: t.languageCode;
+            t.vttURL = [baseURL stringByAppendingString:@"&fmt=vtt"];
+            [out addObject:t];
+        }
+    } @catch (id ex) {}
+    return out;
 }
 
 #pragma mark - Playlist batches
@@ -604,7 +637,14 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
     });
     YMDownloadSetQuietFailure(job.autoRetries < kYMQueueAutoRetries);
     UIViewController *presenter = [YMHelpers topViewController:nil];
-    YMDownloadStart(video, audios, job.captions ?: @[], fileName, job.destination, job.thumbnailURL, job.isShorts, presenter);
+    // Plan captions against this job's own response: sheet-selected
+    // tracks plus the dual-caption rows, exactly like an immediate
+    // download. Playlist jobs arrive with no selected tracks and get
+    // both rows from the response; Photos/audio keep selected only.
+    NSArray<YMCaptionTrack *> *captions = job.captions ?: @[];
+    if (video && job.destination == YMDownloadDestinationFiles)
+        captions = YMDownloadCaptionPlanWithAvailableTracks(captions, YMCaptionTracksFromResponse(response));
+    YMDownloadStart(video, audios, captions, fileName, job.destination, job.thumbnailURL, job.isShorts, presenter);
 }
 
 @end
@@ -642,6 +682,9 @@ void YMDownloadQueueAdd(NSString *videoID, NSString *title, NSString *channel, N
             for (NSURL *url in existing) {
                 [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
                 [YMLibraryHelpers deleteThumbnailsForFile:url];
+                // Sidecars too (kept while a same-basename sibling
+                // lives), or the re-download inherits stale captions.
+                YMDeleteSidecarCaptionsForVideoURL(url);
                 [YMLibraryHelpers setMetadataForURL:url entry:nil];
             }
             add();
@@ -764,7 +807,7 @@ void YMDownloadQueueAddPlaylist(NSArray<NSDictionary *> *videos, NSString *playl
             job.isShorts = NO;
             job.preference = YMDefaultPreference();
             job.audioKeys = @[];
-            job.captions = @[];
+            job.captions = @[];   // dual-caption rows are planned from the resolved response at start
             job.libraryPlaylistID = libraryPlaylistID;
             job.batchID = batchID;
             [manager addJob:job];

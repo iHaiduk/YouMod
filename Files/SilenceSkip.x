@@ -29,8 +29,12 @@
 // Because metering needs the AVPlayer stack, enabling either toggle routes
 // playback to MLAVPlayer/HLS the same way FixPlaybackIssues.x does (report
 // no supported DASH while HLS exists). Tradeoff: HLS quality ladder instead
-// of DASH (typically capped lower, no HDR) and it applies to Shorts too,
-// since MLStreamingData has no Shorts/watch context. Removing the
+// of DASH (typically capped lower, no HDR). MLStreamingData itself has no
+// Shorts/watch/live context, so routing is skipped only when the currently
+// presented player is known to be Shorts/live (where the feature is
+// suspended anyway); with no known context it still routes, so watch
+// playback is not broken -- the first Short/live stream selected before the
+// current player updates can therefore still land on HLS. Removing the
 // MLStreamingData hook below keeps the feature working only when playback is
 // already on MLAVPlayer (e.g. FixPlaybackIssues enabled). Routing is decided
 // at stream selection, so toggling mid-video takes effect on the next video.
@@ -71,16 +75,43 @@ static const float kTapGainRestoreSlewDbPerSec = 40.0f;    // toggle-off return 
 
 #pragma mark - Tap shared state (render thread <-> control loop)
 
-// Energy accumulated by the tap since the last control tick; the control
-// loop exchanges it to zero and gets a true RMS over the tick interval.
-static _Atomic uint64_t gTapEnergyFixed = ATOMIC_VAR_INIT(0); // sum of squares * 1e6 (no atomic_fetch_add for double in C11)
-static _Atomic uint64_t gTapFrames = ATOMIC_VAR_INIT(0);   // sample-frames (all channels counted in energy)
-static _Atomic uint64_t gTapLastBufferMach = ATOMIC_VAR_INIT(0);
-static _Atomic float gTapTargetGainDb = ATOMIC_VAR_INIT(0.0f);
-static _Atomic float gTapSlewDbPerSec = ATOMIC_VAR_INIT(10.0f); // = kTapGainSlewDbPerSec
-static _Atomic int gTapFormatOK = ATOMIC_VAR_INIT(0);
+// Per-tap (i.e. per-item) state, never global: a new item's tap can be
+// prepared before the old item's tap is unprepared, and with globals the old
+// unprepare would kill the new tap's metering (and the old tap's energy
+// would pollute the new item's RMS). Each tap owns one reference (released
+// in finalize) and the controller owns another for the attached tap, so the
+// struct outlives whichever side lets go first.
+// Energy is accumulated since the last control tick; the control loop
+// exchanges it to zero and gets a true RMS over the tick interval.
+typedef struct {
+    _Atomic uint64_t energyFixed; // sum of squares * 1e6 (no atomic_fetch_add for double in C11)
+    _Atomic uint64_t frames;      // sample-frames (all channels counted in energy)
+    _Atomic uint64_t lastBufferMach;
+    _Atomic float targetGainDb;
+    _Atomic float slewDbPerSec;
+    _Atomic int formatOK;
+    _Atomic int refCount;
+} YMTapShared;
+
+static YMTapShared *YMTapSharedCreate(float targetGainDb, float slewDbPerSec) {
+    YMTapShared *shared = calloc(1, sizeof(YMTapShared));
+    if (!shared) return NULL;
+    atomic_init(&shared->energyFixed, 0);
+    atomic_init(&shared->frames, 0);
+    atomic_init(&shared->lastBufferMach, 0);
+    atomic_init(&shared->targetGainDb, targetGainDb);
+    atomic_init(&shared->slewDbPerSec, slewDbPerSec);
+    atomic_init(&shared->formatOK, 0);
+    atomic_init(&shared->refCount, 2); // tap's ref + controller's ref
+    return shared;
+}
+
+static void YMTapSharedRelease(YMTapShared *shared) {
+    if (shared && atomic_fetch_sub(&shared->refCount, 1) == 1) free(shared);
+}
 
 typedef struct {
+    YMTapShared *shared;
     float currentGainDb;
     double sampleRate;
     uint32_t channels;
@@ -98,14 +129,19 @@ static double YMMachSeconds(uint64_t mach) {
 }
 
 static void YMTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
-    (void)tap; (void)clientInfo;
+    (void)tap;
     YMTapStorage *storage = calloc(1, sizeof(YMTapStorage));
-    if (storage) storage->currentGainDb = atomic_load(&gTapTargetGainDb);
+    if (storage) {
+        storage->shared = (YMTapShared *)clientInfo;
+        if (storage->shared) storage->currentGainDb = atomic_load(&storage->shared->targetGainDb);
+    }
     *tapStorageOut = storage;
 }
 
 static void YMTapFinalize(MTAudioProcessingTapRef tap) {
-    free(MTAudioProcessingTapGetStorage(tap));
+    YMTapStorage *storage = MTAudioProcessingTapGetStorage(tap);
+    if (storage) YMTapSharedRelease(storage->shared); // tap's ref
+    free(storage);
 }
 
 static void YMTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
@@ -123,12 +159,14 @@ static void YMTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
     storage->formatOK = format->mFormatID == kAudioFormatLinearPCM && storage->channels > 0 &&
         ((storage->isFloat && storage->bitsPerChannel == 32) ||
          (!storage->isFloat && storage->bitsPerChannel == 16));
-    atomic_store(&gTapFormatOK, storage->formatOK ? 1 : 0);
+    if (storage->shared) atomic_store(&storage->shared->formatOK, storage->formatOK ? 1 : 0);
 }
 
 static void YMTapUnprepare(MTAudioProcessingTapRef tap) {
-    (void)tap;
-    atomic_store(&gTapFormatOK, 0);
+    // Only this tap's state: unpreparing a replaced item must not kill
+    // metering on the item that replaced it.
+    YMTapStorage *storage = MTAudioProcessingTapGetStorage(tap);
+    if (storage && storage->shared) atomic_store(&storage->shared->formatOK, 0);
 }
 
 // Render thread: no locks, no allocation, no ObjC. Meters pre-gain RMS and
@@ -141,10 +179,10 @@ static void YMTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames,
     *numberFramesOut = numberFrames;
     *flagsOut = flags;
     YMTapStorage *storage = MTAudioProcessingTapGetStorage(tap);
-    if (!storage || !storage->formatOK || numberFrames <= 0) return;
+    if (!storage || !storage->shared || !storage->formatOK || numberFrames <= 0) return;
 
-    const float targetDb = atomic_load(&gTapTargetGainDb);
-    const float slewDbPerSec = atomic_load(&gTapSlewDbPerSec);
+    const float targetDb = atomic_load(&storage->shared->targetGainDb);
+    const float slewDbPerSec = atomic_load(&storage->shared->slewDbPerSec);
     const float maxStepDb = (float)(slewDbPerSec / storage->sampleRate);
     // One-pole toward the target (tau ~120 ms) inside the slew cap: the
     // pole makes the approach ease out, the cap bounds the worst case.
@@ -203,9 +241,9 @@ static void YMTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames,
     }
 
     if (sampleCount > 0) {
-        atomic_fetch_add(&gTapEnergyFixed, (uint64_t)(energy * 1e6));
-        atomic_fetch_add(&gTapFrames, sampleCount);
-        atomic_store(&gTapLastBufferMach, mach_absolute_time());
+        atomic_fetch_add(&storage->shared->energyFixed, (uint64_t)(energy * 1e6));
+        atomic_fetch_add(&storage->shared->frames, sampleCount);
+        atomic_store(&storage->shared->lastBufferMach, mach_absolute_time());
     }
 }
 
@@ -228,12 +266,18 @@ static YMTapCreateFn YMResolveTapCreate(void) {
     return fn;
 }
 
-static MTAudioProcessingTapRef YMCreateTap(void) {
+// On success *sharedOut holds the controller's ref to the tap's state
+// (release with YMTapSharedRelease); the tap holds the other ref.
+static MTAudioProcessingTapRef YMCreateTap(float targetGainDb, float slewDbPerSec,
+                                           YMTapShared **sharedOut) {
+    *sharedOut = NULL;
     YMTapCreateFn create = YMResolveTapCreate();
     if (!create) return NULL;
+    YMTapShared *shared = YMTapSharedCreate(targetGainDb, slewDbPerSec);
+    if (!shared) return NULL;
     MTAudioProcessingTapCallbacks callbacks = {
         .version = kMTAudioProcessingTapCallbacksVersion_0,
-        .clientInfo = NULL,
+        .clientInfo = shared,
         .init = YMTapInit,
         .finalize = YMTapFinalize,
         .prepare = YMTapPrepare,
@@ -245,7 +289,13 @@ static MTAudioProcessingTapRef YMCreateTap(void) {
     // the mix/app volume like normal audio.
     OSStatus status = create(kCFAllocatorDefault, &callbacks,
                              kMTAudioProcessingTapCreationFlag_PreEffects, &tap);
-    return status == noErr ? tap : NULL;
+    if (status != noErr || !tap) {
+        YMTapSharedRelease(shared); // controller's ref
+        YMTapSharedRelease(shared); // tap's ref (finalize never runs)
+        return NULL;
+    }
+    *sharedOut = shared;
+    return tap;
 }
 
 #pragma mark - Controller
@@ -270,6 +320,7 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     __weak AVPlayerItem *_attachedItem;
     AVMutableAudioMix *_ourMix;
     AVAudioMix *_originalMix;
+    YMTapShared *_tapShared;                        // controller ref, attached tap only
     NSTimeInterval _lastAttachAttempt;
     NSInteger _reattachCount;
     NSTimeInterval _reattachWindowStart;
@@ -279,11 +330,21 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     NSTimeInterval _videoChangedAt;
     BOOL _wasPlayingAd;
     NSTimeInterval _pendingRateRestoreAt;           // 0 = none
+    __weak YTPlayerViewController *_pendingRestorePlayer;
     NSTimeInterval _restoreSlewUntil;               // fast gain return after toggle-off
 
     float _baseRate;                                // user's rate, respected as the base
     float _lastAppliedRate;
+    __weak YTPlayerViewController *_spedPlayer;     // player our sped rate is live on
     BOOL _applyingRate;
+    // External rate change while our multiplier inflates the rate (hold-to-
+    // speed, menu pick): we yield instead of adopting it as the base, so the
+    // sped rate can never ratchet the base up. Cleared when the rate returns
+    // to the base (hold released) or, for non-hold changes, once it settles.
+    BOOL _externalOverride;
+    float _externalOverrideRate;
+    NSTimeInterval _externalOverrideSince;
+    BOOL _overrideSuspectedHold;
     double _multiplier;                             // 1.0 .. kMaxSilenceMultiplier
     YMSilenceState _silenceState;
     NSTimeInterval _silencePendingSince;
@@ -339,26 +400,123 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     if (player) [_avPlayers addObject:player];
 }
 
+- (BOOL)ourRateOutstanding {
+    // Our sped rate is still the live rate (not yet restored), even if the
+    // multiplier has since decayed in a suspended context without applying.
+    return _lastAppliedRate > _baseRate + 0.03f;
+}
+
+- (void)setTapTargetGainDb:(float)gainDb {
+    if (_tapShared) atomic_store(&_tapShared->targetGainDb, gainDb);
+}
+
+- (void)setTapSlewDbPerSec:(float)slewDbPerSec {
+    if (_tapShared) atomic_store(&_tapShared->slewDbPerSec, slewDbPerSec);
+}
+
+// Hold-to-speed (Player.x) saves the overlay's current rate into
+// GlobalSavedNormalRate when the hold begins and restores it on release.
+// While we are speeding, that "current rate" is our multiplied rate, so the
+// saved normal gets polluted and every later restore ratchets up. The hold
+// writes it just before calling setPlaybackRate:, so repair it here --
+// before the release can read it back. Returns YES if it was polluted
+// (which also identifies the incoming change as a hold).
+- (BOOL)repairPollutedSavedNormalRate {
+    if (_multiplier <= 1.01 && ![self ourRateOutstanding]) return NO;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    float saved = [defaults floatForKey:GlobalSavedNormalRate];
+    if (saved <= _baseRate + 0.03f) return NO;
+    if (fabsf(saved - _lastAppliedRate) > 0.06f &&
+        fabsf(saved - [self effectiveRate]) > 0.06f) return NO;
+    [defaults setFloat:_baseRate forKey:GlobalSavedNormalRate];
+    return YES;
+}
+
+// The configured hold-to-speed rate arriving while we speed is most
+// plausibly a hold even when the saved-normal repair did not fire (e.g.
+// base already at the rate cap, so the saved normal was not polluted).
+// A menu pick to exactly this rate pauses silence-skip until the next
+// rate change instead of being adopted -- no ratchet either way.
+- (BOOL)isLikelyHoldRate:(float)rate {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (![defaults boolForKey:HoldToSpeedEnabled]) return NO;
+    return fabsf(rate - (float)[YouModPlaybackSpeed configuredHoldToSpeedRate]) < 0.03f;
+}
+
 // Called from the setPlaybackRate: hook for changes we did not make
 // (user menu pick, auto-speed, hold-to-speed). An echo of our own applied
-// rate is ignored so the base cannot ratchet up while speeding.
+// rate is ignored, and a change arriving while our multiplier inflates the
+// rate is never adopted as the base directly -- that is how hold-to-speed
+// used to ratchet the base up to the sped rate. Instead we yield (stop
+// applying our rate) until the rate returns to the base (hold released) or
+// a non-hold change settles and is adopted in tick.
 - (void)noteExternalRate:(float)rate {
     if (_applyingRate || rate < 0.05f) return;
+    BOOL repaired = [self repairPollutedSavedNormalRate];
     @try { if (_player.isPlayingAd) return; } @catch (...) {} // ad rate is not the user's
-    if (_multiplier > 1.01 && fabsf(rate - _lastAppliedRate) < 0.03f) return;
+    BOOL speeding = _multiplier > 1.01 || [self ourRateOutstanding];
+    if (speeding && fabsf(rate - _lastAppliedRate) < 0.03f) return; // echo of our rate
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (_externalOverride) {
+        if (fabsf(rate - _baseRate) < 0.03f) {
+            _externalOverride = NO; // hold released back to the true base
+            _lastAppliedRate = _baseRate;
+            return;
+        }
+        if (fabsf(rate - _externalOverrideRate) < 0.03f) {
+            // Same rate re-asserted: a hold released with the speed lock
+            // toggled on keeps the hold rate as the user's rate.
+            if (_overrideSuspectedHold && [defaults boolForKey:GlobalSpeedLocked]) {
+                _baseRate = rate;
+                _externalOverride = NO;
+                _lastAppliedRate = rate;
+            }
+            return;
+        }
+        // A different rate supersedes the override (menu pick after a hold,
+        // unlock restoring the saved normal, ...). It is no longer the
+        // hold's rate, so let it settle and be adopted in tick.
+        _externalOverrideRate = rate;
+        _externalOverrideSince = [NSDate timeIntervalSinceReferenceDate];
+        _overrideSuspectedHold = repaired || [self isLikelyHoldRate:rate];
+        _lastAppliedRate = rate;
+        return;
+    }
+
+    if (speeding) {
+        _externalOverride = YES;
+        _externalOverrideRate = rate;
+        _externalOverrideSince = [NSDate timeIntervalSinceReferenceDate];
+        // A polluted saved normal, a speed lock already on, or the
+        // configured hold rate means this is hold-to-speed: temporary,
+        // never adopt it as the base.
+        _overrideSuspectedHold = repaired || [defaults boolForKey:GlobalSpeedLocked] ||
+            [self isLikelyHoldRate:rate];
+        _multiplier = 1.0;
+        _silenceState = YMSilenceStateNormal;
+        _pendingRateRestoreAt = 0; // external rate supersedes our restore
+        _pendingRestorePlayer = nil;
+        _lastAppliedRate = rate;
+        return;
+    }
     _baseRate = rate;
 }
 
 #pragma mark Tap attach/detach
 
 - (MLAVPlayer *)avPlayerForVideoID:(NSString *)videoID {
+    // Exact video-ID match only. A player whose videoId is not (yet) known
+    // may be an inline feed preview; tapping it would meter/gain the wrong
+    // audio. Without a video ID we do not attach at all.
+    if (!videoID) return nil;
     MLAVPlayer *fallback = nil;
     for (MLAVPlayer *player in _avPlayers.allObjects) {
         NSString *candidateID = nil;
         @try { candidateID = player.video.videoDetails.videoId; } @catch (...) {}
-        if (videoID && candidateID && ![candidateID isEqualToString:videoID]) continue;
+        if (!candidateID || ![candidateID isEqualToString:videoID]) continue;
         if (player.active) return player;
-        if (!fallback) fallback = player;
+        if (!fallback) fallback = player; // same video, inactive (paused/background)
     }
     return fallback;
 }
@@ -371,15 +529,22 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     _attachedItem = nil;
     _ourMix = nil;
     _originalMix = nil;
+    YMTapSharedRelease(_tapShared); // controller's ref; tap keeps its own
+    _tapShared = NULL;
     _reattachCount = 0;
 }
 
 // Builds a mix = existing mix (volumes preserved) + our tap on audio tracks.
 // Returns nil when attaching would lose app state we cannot reproduce
 // (unknown track params, an app tap already present) or tracks are not
-// loaded yet; the caller distinguishes via `refuse`.
-- (AVMutableAudioMix *)mixWithTapForItem:(AVPlayerItem *)item refuse:(BOOL *)refuse {
+// loaded yet; the caller distinguishes via `refuse`. On success *sharedOut
+// holds the controller's ref to the new tap's per-item state.
+- (AVMutableAudioMix *)mixWithTapForItem:(AVPlayerItem *)item
+                                  refuse:(BOOL *)refuse
+                               sharedOut:(YMTapShared **)sharedOut
+                                     now:(NSTimeInterval)now {
     *refuse = NO;
+    *sharedOut = NULL;
     NSMutableDictionary<NSNumber *, AVAssetTrack *> *audioTracks = [NSMutableDictionary dictionary];
     @try {
         for (AVAssetTrack *track in [item.asset tracksWithMediaType:AVMediaTypeAudio]) {
@@ -422,7 +587,8 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
         }
     }
 
-    MTAudioProcessingTapRef tap = YMCreateTap();
+    float slew = now < _restoreSlewUntil ? kTapGainRestoreSlewDbPerSec : kTapGainSlewDbPerSec;
+    MTAudioProcessingTapRef tap = YMCreateTap(_gainDb, slew, sharedOut);
     if (!tap) { *refuse = YES; return nil; }
     for (AVMutableAudioMixInputParameters *param in params) {
         // audioMix only carries audio params; tap every param we kept so a
@@ -455,7 +621,7 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
         if (now - _reattachWindowStart > 10.0) { _reattachWindowStart = now; _reattachCount = 0; }
         if (++_reattachCount > 5) {
             [_refusedItems addObject:item];
-            _attachedItem = nil; _ourMix = nil; _originalMix = nil;
+            [self detachTap]; // app mix is live, so this only drops our state
             return;
         }
     } else if (_attachedItem && _attachedItem != item) {
@@ -463,7 +629,8 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     }
 
     BOOL refuse = NO;
-    AVMutableAudioMix *mix = [self mixWithTapForItem:item refuse:&refuse];
+    YMTapShared *shared = NULL;
+    AVMutableAudioMix *mix = [self mixWithTapForItem:item refuse:&refuse sharedOut:&shared now:now];
     if (!mix) {
         if (refuse) [_refusedItems addObject:item];
         return;
@@ -471,6 +638,8 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     _originalMix = item.audioMix;
     _ourMix = mix;
     _attachedItem = item;
+    YMTapSharedRelease(_tapShared); // replaced tap (re-assert) keeps its own ref
+    _tapShared = shared;
     item.audioMix = mix;
     // Ask the asset to load tracks so a later variant/track change can be
     // re-tapped; harmless if already loaded.
@@ -480,11 +649,33 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
 #pragma mark Rate
 
 - (void)applyRate:(float)rate toPlayer:(YTPlayerViewController *)player {
-    if (!player || fabsf(rate - _lastAppliedRate) < 0.004f) return;
+    if (!player) return;
+    if (rate > _baseRate + 0.03f) _spedPlayer = player;
+    else _spedPlayer = nil;
+    if (fabsf(rate - _lastAppliedRate) < 0.004f) return;
     _applyingRate = YES;
     @try { [player setPlaybackRate:rate]; } @catch (...) {}
     _applyingRate = NO;
     _lastAppliedRate = rate;
+}
+
+// Unconditionally put the user's base rate back on `player` (the pending /
+// suspended restore paths, where _lastAppliedRate may already read as the
+// base while the live rate is still our sped one).
+- (void)forceRestoreBaseRateToPlayer:(YTPlayerViewController *)player {
+    if (!player) return;
+    _multiplier = 1.0;
+    BOOL isAd = NO;
+    @try { isAd = player.isPlayingAd; } @catch (...) {}
+    if (isAd) {
+        // Never change an ad's rate; restore the tick the ad ends instead.
+        _pendingRateRestoreAt = [NSDate timeIntervalSinceReferenceDate];
+        _pendingRestorePlayer = player;
+        return;
+    }
+    _silenceState = YMSilenceStateNormal;
+    _lastAppliedRate = -1.0f; // force the apply below
+    [self applyRate:_baseRate toPlayer:player];
 }
 
 - (float)effectiveRate {
@@ -493,24 +684,40 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
 }
 
 - (void)resetForVideoChange:(YTPlayerViewController *)player now:(NSTimeInterval)now {
-    BOOL wasSpeeding = _multiplier > 1.01;
+    // Not just the multiplier: it decays to 1 in suspended contexts (Shorts,
+    // ad) without the live rate being restored, so an outstanding sped rate
+    // or an unexecuted pending restore also counts. Otherwise the restore
+    // is lost here and the base gets seeded from the sped overlay rate.
+    BOOL wasSpeeding = _multiplier > 1.01 || [self ourRateOutstanding] ||
+        _pendingRateRestoreAt > 0;
     _multiplier = 1.0;
     _silenceState = YMSilenceStateNormal;
+    _externalOverride = NO;
     _levelValid = NO;
     _loudnessValid = NO;
     _gainDb = 0.0f; // tap slew makes this a fade, not a step
-    atomic_store(&gTapTargetGainDb, 0.0f);
+    [self setTapTargetGainDb:0.0f];
     [self detachTap];
     // The app normally reapplies the user's rate for the new video; if we
     // had sped the previous one up, re-assert the base shortly after in
-    // case it did not (delay lets auto-speed set the new base first).
+    // case it did not (delay lets auto-speed set the new base first). The
+    // pending restore survives further resets until it actually executes.
     _pendingRateRestoreAt = wasSpeeding ? now + 0.3 : 0;
+    _pendingRestorePlayer = wasSpeeding ? player : nil;
     if (!wasSpeeding) {
         // Seed the base from the overlay so enabling mid-video at 1.5x does
-        // not first drag the rate down to the 1.0 default.
+        // not first drag the rate down to the 1.0 default. Never from a
+        // Shorts/ad player: its rate is not the watch base.
+        BOOL seedable = YES;
+        @try { seedable = !player.isPlayingAd; } @catch (...) {}
+        UIViewController *parent = player.parentViewController;
+        Class shortsClass = %c(YTShortsPlayerViewController);
+        Class reelClass = %c(YTReelContainerViewController);
+        if ((shortsClass && [parent isKindOfClass:shortsClass]) ||
+            (reelClass && [parent isKindOfClass:reelClass])) seedable = NO;
         id overlay = nil;
         @try { overlay = player.activeVideoPlayerOverlay; } @catch (...) {}
-        if ([overlay respondsToSelector:@selector(currentPlaybackRate)]) {
+        if (seedable && [overlay respondsToSelector:@selector(currentPlaybackRate)]) {
             float overlayRate = [(YTMainAppVideoPlayerOverlayViewController *)overlay currentPlaybackRate];
             if (overlayRate > 0.05f) _baseRate = overlayRate;
         }
@@ -540,15 +747,20 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     if (!skipEnabled && !normEnabled) {
         if (_dirty) {
             // Instant return of the user's rate; gain fades back in ~0.15 s.
+            // Restore the player our sped rate is actually live on, which
+            // may not be the currently presented one (Shorts/ad in between).
             _multiplier = 1.0;
             _silenceState = YMSilenceStateNormal;
             _gainDb = 0.0f;
-            atomic_store(&gTapTargetGainDb, 0.0f);
-            atomic_store(&gTapSlewDbPerSec, kTapGainRestoreSlewDbPerSec);
-            if (player && player == _player && !player.isPlayingAd) {
-                _lastAppliedRate = -1.0f; // force the apply below
-                [self applyRate:_baseRate toPlayer:player];
+            [self setTapTargetGainDb:0.0f];
+            [self setTapSlewDbPerSec:kTapGainRestoreSlewDbPerSec];
+            YTPlayerViewController *target = _spedPlayer ?: _pendingRestorePlayer ?:
+                (player == _player ? player : nil);
+            if (!_externalOverride && target && !target.isPlayingAd) {
+                [self forceRestoreBaseRateToPlayer:target];
             }
+            _pendingRateRestoreAt = 0;
+            _pendingRestorePlayer = nil;
             [self detachTap];
             _dirty = NO;
         }
@@ -557,21 +769,23 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
         return;
     }
     _dirty = YES;
-    atomic_store(&gTapSlewDbPerSec,
-                 now < _restoreSlewUntil ? kTapGainRestoreSlewDbPerSec : kTapGainSlewDbPerSec);
+    [self setTapSlewDbPerSec:
+        now < _restoreSlewUntil ? kTapGainRestoreSlewDbPerSec : kTapGainSlewDbPerSec];
 
     // Toggling one feature off mid-flight: undo only its half, instantly.
-    if (_wasSkipEnabled && !skipEnabled && _multiplier > 1.0) {
+    if (_wasSkipEnabled && !skipEnabled &&
+        (_multiplier > 1.0 || [self ourRateOutstanding])) {
         _multiplier = 1.0;
         _silenceState = YMSilenceStateNormal;
-        if (player && player == _player && !player.isPlayingAd) {
-            _lastAppliedRate = -1.0f;
-            [self applyRate:_baseRate toPlayer:player];
+        YTPlayerViewController *target = _spedPlayer ?: _pendingRestorePlayer ?:
+            (player == _player ? player : nil);
+        if (!_externalOverride && target && !target.isPlayingAd) {
+            [self forceRestoreBaseRateToPlayer:target];
         }
     }
     if (_wasNormEnabled && !normEnabled && _gainDb != 0.0f) {
         _gainDb = 0.0f;
-        atomic_store(&gTapTargetGainDb, 0.0f);
+        [self setTapTargetGainDb:0.0f];
         _restoreSlewUntil = now + 0.5;
     }
     _wasSkipEnabled = skipEnabled;
@@ -588,8 +802,10 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
 
     BOOL isAd = NO;
     @try { isAd = player.isPlayingAd; } @catch (...) {}
-    if (_wasPlayingAd && !isAd && _multiplier <= 1.01) {
-        _pendingRateRestoreAt = now; // ad may have left its own rate behind
+    if (_wasPlayingAd && !isAd && !_externalOverride) {
+        // Ad may have left its own (or our sped) rate behind; restore now.
+        _pendingRateRestoreAt = now;
+        _pendingRestorePlayer = player;
     }
     _wasPlayingAd = isAd;
 
@@ -616,21 +832,56 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     BOOL live = NO;
     @try { live = isLivePlayback(player); } @catch (...) {}
 
-    // Suspended contexts: never touch the rate (ads must play at app rate,
+    // A non-hold external change (menu pick, auto-speed) that arrived while
+    // we were speeding settles into the new base; a suspected hold never
+    // does -- it ends by returning to the base (see noteExternalRate:).
+    if (_externalOverride && !_overrideSuspectedHold &&
+        now - _externalOverrideSince > 1.2) {
+        _baseRate = _externalOverrideRate;
+        _lastAppliedRate = _externalOverrideRate;
+        _externalOverride = NO;
+    }
+
+    // Pending restore executes even in suspended/paused contexts (Shorts,
+    // live, muted): dropping it there is what left the sped rate live and
+    // let it be seeded as the new base. Only an ad defers it -- ads play at
+    // the app rate, and the restore runs the tick the ad ends.
+    if (_pendingRateRestoreAt > 0 && now >= _pendingRateRestoreAt &&
+        !isAd && !_externalOverride) {
+        YTPlayerViewController *target = _pendingRestorePlayer ?: player;
+        _pendingRateRestoreAt = 0;
+        _pendingRestorePlayer = nil;
+        [self forceRestoreBaseRateToPlayer:target];
+    }
+
+    // Suspended contexts: never speed up (ads must play at app rate,
     // Shorts/live/muted previews are not ours to speed up), gain to unity.
+    // Entering one while sped restores the base immediately instead of
+    // decaying the multiplier while the live rate stays sped.
     BOOL suspended = isAd || isShorts || live || muted;
     if (suspended || !playing || seeked) {
         _silenceState = YMSilenceStateNormal;
-        if (!isAd && _multiplier > 1.0) {
-            // Glide back to base (pause/seek/shorts), still smooth.
-            _multiplier = fmax(1.0, _multiplier * exp(-kMultiplierDownLogRate * dt));
-            if (!suspended) [self applyRate:[self effectiveRate] toPlayer:player];
-        } else if (isAd) {
+        if (isAd) {
+            if (!_externalOverride && _pendingRateRestoreAt == 0 &&
+                (_multiplier > 1.01 || [self ourRateOutstanding])) {
+                _pendingRateRestoreAt = now; // executes when the ad ends
+                _pendingRestorePlayer = player;
+            }
             _multiplier = 1.0; // do not apply anything during an ad
+        } else if (suspended) {
+            if (!_externalOverride && ([self ourRateOutstanding] || _spedPlayer)) {
+                [self forceRestoreBaseRateToPlayer:_spedPlayer ?: player];
+            } else {
+                _multiplier = 1.0;
+            }
+        } else if (_multiplier > 1.0 && !_externalOverride) {
+            // Glide back to base (pause/seek), still smooth.
+            _multiplier = fmax(1.0, _multiplier * exp(-kMultiplierDownLogRate * dt));
+            [self applyRate:[self effectiveRate] toPlayer:player];
         }
         if (suspended) {
             _gainDb = 0.0f;
-            atomic_store(&gTapTargetGainDb, 0.0f);
+            [self setTapTargetGainDb:0.0f];
         }
         if (!playing) return;
         if (suspended) return;
@@ -642,8 +893,12 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     // --- Base-rate sync -------------------------------------------------
     // When not speeding, trust the overlay's rate as the user's base (covers
     // speed picks that bypass setPlaybackRate:). Skipped right after a video
-    // change so a leftover sped rate cannot become the new base.
-    if (_multiplier <= 1.01 && now - _videoChangedAt > 1.0 && _pendingRateRestoreAt == 0) {
+    // change, while a restore is pending, while our sped rate is still
+    // outstanding, and during an external override, so a leftover sped rate
+    // can never become the new base.
+    if (_multiplier <= 1.01 && now - _videoChangedAt > 1.0 &&
+        _pendingRateRestoreAt == 0 && !_externalOverride &&
+        ![self ourRateOutstanding]) {
         id overlay = nil;
         @try { overlay = player.activeVideoPlayerOverlay; } @catch (...) {}
         if ([overlay respondsToSelector:@selector(currentPlaybackRate)]) {
@@ -654,20 +909,17 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
             }
         }
     }
-    if (_pendingRateRestoreAt > 0 && now >= _pendingRateRestoreAt && !isAd) {
-        _pendingRateRestoreAt = 0;
-        _lastAppliedRate = -1.0f;
-        [self applyRate:_baseRate toPlayer:player];
-    }
-
 
     // --- Metering -------------------------------------------------------
-    double energy = (double)atomic_exchange(&gTapEnergyFixed, 0) / 1e6;
-    uint64_t frames = atomic_exchange(&gTapFrames, 0);
-    uint64_t lastBufferMach = atomic_load(&gTapLastBufferMach);
-    BOOL meterFresh = lastBufferMach > 0 &&
+    // Only the attached tap's own state: a replaced item's tap unpreparing
+    // or still rendering cannot kill or pollute this item's metering.
+    YMTapShared *tapShared = _tapShared;
+    double energy = tapShared ? (double)atomic_exchange(&tapShared->energyFixed, 0) / 1e6 : 0;
+    uint64_t frames = tapShared ? atomic_exchange(&tapShared->frames, 0) : 0;
+    uint64_t lastBufferMach = tapShared ? atomic_load(&tapShared->lastBufferMach) : 0;
+    BOOL meterFresh = tapShared && lastBufferMach > 0 &&
         YMMachSeconds(mach_absolute_time() - lastBufferMach) < 0.6 &&
-        atomic_load(&gTapFormatOK) != 0;
+        atomic_load(&tapShared->formatOK) != 0;
     if (frames > 0 && meterFresh) {
         double meanSquare = energy / (double)frames;
         float tickDb = (float)(10.0 * log10(meanSquare + 1e-12));
@@ -701,7 +953,7 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
         // No tap (HAM stack, refused item, unsupported format): fail safe
         // to base rate and unity gain rather than acting on stale levels.
         _levelValid = NO;
-        if (_multiplier > 1.0) {
+        if (!_externalOverride && (_multiplier > 1.0 || [self ourRateOutstanding])) {
             _multiplier = fmax(1.0, _multiplier * exp(-kMultiplierDownLogRate * dt));
             [self applyRate:[self effectiveRate] toPlayer:player];
         }
@@ -709,7 +961,9 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
     }
 
     // --- Silence skip ---------------------------------------------------
-    if (skipEnabled && _levelValid) {
+    // While an external override (hold/menu) owns the rate, do not apply
+    // ours; metering and gain normalization above/below still run.
+    if (skipEnabled && _levelValid && !_externalOverride) {
         float enterDb = [self silenceEnterDb];
         float exitDb = enterDb + kSilenceHysteresisDb;
         switch (_silenceState) {
@@ -754,7 +1008,7 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
         if (fabsf(desiredDb - _gainDb) > kGainDeadbandDb) {
             float slew = (desiredDb < _gainDb ? kGainSlewDownDbPerSec : kGainSlewUpDbPerSec) * (float)dt;
             _gainDb += fmaxf(-slew, fminf(slew, desiredDb - _gainDb));
-            atomic_store(&gTapTargetGainDb, _gainDb);
+            [self setTapTargetGainDb:_gainDb];
         }
     }
 }
@@ -773,8 +1027,8 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
 #pragma mark - Hooks
 
 // Capture MLAVPlayer instances so the control loop can find the AVPlayerItem
-// for the current video. Weak registry; inline/preview players are filtered
-// out by video ID + active flag.
+// for the current video. Weak registry; only an exact video-ID match is
+// ever tapped, so inline/preview players are never attached to.
 %hook MLAVPlayer
 - (instancetype)initWithVideo:(MLVideo *)video playerConfig:(MLInnerTubePlayerConfig *)playerConfig
                stickySettings:(MLPlayerStickySettings *)stickySettings
@@ -792,17 +1046,37 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
 // Route to MLAVPlayer/HLS while either feature is on (see header comment
 // for the quality tradeoff). Mirrors FixPlaybackIssues.x; the two hooks
 // chain harmlessly if both are active.
+//
+// MLStreamingData carries no Shorts/watch/live context, and the feature is
+// suspended in Shorts/live anyway, so do not route when the currently
+// presented player is known to be Shorts or live (next-Short selection,
+// live reload/quality change). Limitation: with no known context -- first
+// Short/live selected before the current player updates, feed previews --
+// routing still happens, because guessing "not watch" there would break
+// the feature on regular videos; a Short/live that lands on HLS is merely
+// quality-capped, the feature itself stays suspended.
+static BOOL YMShouldRouteToHLS(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (![defaults boolForKey:YMSkipSilenceKey] &&
+        ![defaults boolForKey:YMVolumeNormalizationKey]) return NO;
+    YTPlayerViewController *player = YouModCurrentPlayerViewController;
+    if (!player) return YES; // context unavailable: keep watch behavior
+    UIViewController *parent = player.parentViewController;
+    Class shortsClass = %c(YTShortsPlayerViewController);
+    Class reelClass = %c(YTReelContainerViewController);
+    if ((shortsClass && [parent isKindOfClass:shortsClass]) ||
+        (reelClass && [parent isKindOfClass:reelClass])) return NO;
+    @try { if (isLivePlayback(player)) return NO; } @catch (...) {}
+    return YES;
+}
+
 %hook MLStreamingData
 - (BOOL)hasSupportedAudioDASHStreams {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if (([defaults boolForKey:YMSkipSilenceKey] ||
-         [defaults boolForKey:YMVolumeNormalizationKey]) && [self hasHLSData]) return NO;
+    if (YMShouldRouteToHLS() && [self hasHLSData]) return NO;
     return %orig;
 }
 - (BOOL)hasSupportedVideoDASHStreams {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if (([defaults boolForKey:YMSkipSilenceKey] ||
-         [defaults boolForKey:YMVolumeNormalizationKey]) && [self hasHLSData]) return NO;
+    if (YMShouldRouteToHLS() && [self hasHLSData]) return NO;
     return %orig;
 }
 %end

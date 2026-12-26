@@ -136,24 +136,35 @@ static NSString *gPendingVideoID = nil;
 static double gPendingSeconds = 0;
 static NSDate *gPendingDeadline = nil;
 static NSDate *gPendingHardDeadline = nil;
-static NSInteger gPendingAttempts = 0;
 static NSDate *gPendingLastAttempt = nil;
+static BOOL gPendingSeekIssued = NO;      // we already seeked at least once
+static BOOL gPendingSteadyPlayback = NO;  // position advanced plausibly at least once
+static double gPendingLastObservedTime = -1;
+static NSDate *gPendingLastObservedAt = nil;
 
 static void YMBMClearPendingSeek(void) {
     gPendingVideoID = nil;
     gPendingDeadline = nil;
     gPendingHardDeadline = nil;
     gPendingLastAttempt = nil;
-    gPendingAttempts = 0;
+    gPendingLastObservedAt = nil;
+    gPendingSeekIssued = NO;
+    gPendingSteadyPlayback = NO;
+    gPendingLastObservedTime = -1;
 }
 
 static void YMBMArmPendingSeek(NSString *videoID, double seconds) {
     gPendingVideoID = [videoID copy];
     gPendingSeconds = seconds;
-    gPendingDeadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    // Long enough for a slow load (attempts run until the deadline,
+    // not a fixed count); ads extend it up to the hard deadline.
+    gPendingDeadline = [NSDate dateWithTimeIntervalSinceNow:45];
     gPendingHardDeadline = [NSDate dateWithTimeIntervalSinceNow:180];
     gPendingLastAttempt = nil;
-    gPendingAttempts = 0;
+    gPendingLastObservedAt = nil;
+    gPendingSeekIssued = NO;
+    gPendingSteadyPlayback = NO;
+    gPendingLastObservedTime = -1;
 }
 
 // During a pre-roll currentVideoID can be the ad's ID; contentVideoID
@@ -163,32 +174,58 @@ static BOOL YMBMPlayerMatchesPending(YTPlayerViewController *player) {
            [[player contentVideoID] isEqualToString:gPendingVideoID];
 }
 
-// Called from the player hooks. Seeks once the target video is playing and
-// not yet at the bookmark; retries a few times because a seek issued while
-// the player is still loading can be dropped. Never fights the user: after
-// the target is reached (or attempts run out) the state is cleared.
+// Called from the player hooks. Seeks once the target video is playing
+// in the MAIN player and not yet at the bookmark; retries every ~2.5s
+// until the deadline because a seek issued while the player is still
+// loading can be dropped. Never fights the user: reaching the target
+// clears the state, and so does a manual seek — a position jump that
+// lands away from the target after playback was steady or after our
+// own seek. (The initial jump to a resume position, before any steady
+// playback, is not a manual seek: the bookmark wins over resume.)
 static void YMBMTryPendingSeek(YTPlayerViewController *player) {
     if (!gPendingVideoID || !player) return;
+    // Inline feed previews of the same video must not consume or
+    // receive the seek; only the main watch player counts.
+    if (player != YouModCurrentPlayerViewController) return;
     NSDate *now = [NSDate date];
     if ([now compare:gPendingDeadline] == NSOrderedDescending) { YMBMClearPendingSeek(); return; }
     if (!YMBMPlayerMatchesPending(player)) return;
     if (player.isPlayingAd) {
         // Don't burn the window on a pre-roll; keep waiting, bounded.
+        // Ad time is not content time: drop the observation baseline.
         NSDate *extended = [now dateByAddingTimeInterval:10];
         if ([extended compare:gPendingHardDeadline] == NSOrderedAscending) gPendingDeadline = extended;
+        gPendingLastObservedAt = nil;
+        gPendingLastObservedTime = -1;
         return;
     }
     double target = gPendingSeconds;
     double duration = [player currentVideoTotalMediaTime];
     if (duration > 0 && target >= duration) target = MAX(0, duration - 2);
     double current = [player currentVideoMediaTime];
-    if (duration <= 0 && current <= 0) return; // still loading; don't burn attempts
-    if (fabs(current - target) <= 2.0) { YMBMClearPendingSeek(); return; }
-    if (gPendingAttempts >= 3) return; // deadline will clear the state
-    if (gPendingLastAttempt && [now timeIntervalSinceDate:gPendingLastAttempt] < 1.0) return;
+    if (fabs(current - target) <= 2.5) { YMBMClearPendingSeek(); return; }
+    if (gPendingLastObservedAt) {
+        double wallDelta = [now timeIntervalSinceDate:gPendingLastObservedAt];
+        double delta = current - gPendingLastObservedTime;
+        // Playback (even at 3x) cannot explain a bigger jump.
+        BOOL jump = delta < -1.5 || delta > wallDelta * 3.5 + 1.5;
+        if (jump && (gPendingSeekIssued || gPendingSteadyPlayback)) {
+            NSLog(@"[YouMod] bookmarks: manual seek to %.0fs, dropping pending seek to %.0fs",
+                  current, target);
+            YMBMClearPendingSeek();
+            return;
+        }
+        if (!jump && current > 0) gPendingSteadyPlayback = YES;
+    }
+    gPendingLastObservedTime = current;
+    gPendingLastObservedAt = now;
+    // Still loading: a seek now would be dropped. Wait for a duration
+    // (or, if it never arrives, for the position to advance a while).
+    if (duration <= 0 && !(gPendingSteadyPlayback && current > 1)) return;
+    if (gPendingLastAttempt && [now timeIntervalSinceDate:gPendingLastAttempt] < 2.5) return;
     gPendingLastAttempt = now;
-    gPendingAttempts++;
-    NSLog(@"[YouMod] bookmarks: seeking %@ to %.0fs (attempt %ld)", gPendingVideoID, target, (long)gPendingAttempts);
+    gPendingSeekIssued = YES;
+    NSLog(@"[YouMod] bookmarks: seeking %@ to %.0fs", gPendingVideoID, target);
     [player seekToTime:(CGFloat)target];
 }
 
@@ -197,7 +234,15 @@ static void YMBMOpenVideo(NSString *videoID, double seconds) {
     YTPlayerViewController *player = YouModCurrentPlayerViewController;
     if (player && [[player currentVideoID] isEqualToString:videoID]) {
         // Already on this video (list was opened over the watch page):
-        // seek right away; the pending state stays as a backup.
+        // seek right away; the pending state stays as a backup. Mark
+        // the seek as issued with the pre-seek position as baseline:
+        // landing near the target clears the state, a dropped seek
+        // retries, and a manual jump elsewhere drops it instead of
+        // being rolled back.
+        gPendingSeekIssued = YES;
+        gPendingLastObservedTime = [player currentVideoMediaTime];
+        gPendingLastObservedAt = [NSDate date];
+        gPendingLastAttempt = gPendingLastObservedAt;
         [player seekToTime:(CGFloat)seconds];
         return;
     }

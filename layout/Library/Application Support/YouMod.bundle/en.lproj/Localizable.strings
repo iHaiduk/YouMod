@@ -1050,3 +1050,10 @@
 "BOOKMARKS_EMPTY" = "No bookmarks yet. Tap the bookmark button in the player to save a moment with a note.";
 "BOOKMARK_EDIT_NOTE" = "Edit note";
 "BOOKMARK_COPY_LINK" = "Copy link with timestamp";
+"BOOKMARK_SAVED" = "Bookmark saved";
+"BOOKMARK_ALREADY_SAVED" = "Already bookmarked at this moment";
+"BOOKMARK_NO_VIDEO" = "No video to bookmark";
+"BOOKMARK_EXPORT_TEXT" = "Export as text";
+"BOOKMARK_EXPORT_JSON" = "Export as JSON";
+"BOOKMARK_LINK_COPIED" = "Link copied";
+"LIBRARY_PLAYER_DUAL_CAPTIONS" = "Dual captions";

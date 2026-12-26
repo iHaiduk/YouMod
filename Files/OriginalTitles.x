@@ -11,7 +11,9 @@
 + (void)scanResponse:(NSData *)data;
 + (void)addCandidates:(NSDictionary<NSString *, NSSet<NSString *> *> *)found;
 + (void)applyDeArrowTitle:(NSString *)title forVideoID:(NSString *)videoID;
-+ (void)refreshNodesForShown:(NSString *)shown;
++ (void)dropChannelDeArrowMappingsForVideoID:(NSString *)videoID;
++ (NSString *)dropDeArrowMappingLockedForShown:(NSString *)shown;
++ (void)refreshNodesForShown:(NSString *)shown replacedBy:(NSString *)replaced;
 + (NSAttributedString *)replacementFor:(NSAttributedString *)text node:(id)node;
 @end
 
@@ -199,6 +201,19 @@ static NSMutableSet<NSString *> *ymAmbiguous;
 // replacements is dropped rather than guessed.
 static NSMutableDictionary<NSString *, NSString *> *ymDeArrowTitles;
 static NSMutableSet<NSString *> *ymDeArrowAmbiguous;
+// Session dedup for branding asks: a video with a known DeArrow title is
+// never re-asked (new candidates are mapped from ymDeArrowTitleByVideo),
+// and a video with no title yet is re-asked at most once per
+// kYMDeArrowReaskInterval, so rescanning a feed cannot storm sponsor.ajay.
+// The re-ask is usually a DeArrow.x cache/failure-cache hit anyway; it only
+// reaches the network after those TTLs expire.
+static const NSTimeInterval kYMDeArrowReaskInterval = 10 * 60;
+static NSMutableDictionary<NSString *, NSString *> *ymDeArrowTitleByVideo;
+static NSMutableDictionary<NSString *, NSNumber *> *ymDeArrowAskedAt;
+// Shown candidate -> the one videoID it was seen for, or @"" once seen for a
+// second video. A string naming several videos is a channel name or generic
+// label, not a title, and must never be replaced.
+static NSMutableDictionary<NSString *, NSString *> *ymCandidateOwner;
 static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *ymCandidates;
 static NSMutableDictionary<NSString *, NSArray<NSString *> *> *ymOriginals;
 static NSMutableSet<NSString *> *ymRequested;
@@ -259,18 +274,52 @@ static NSTimeInterval ymPausedUntil;
     dispatch_async(ymQueue, ^{
         [self setUp];
         for (NSString *videoID in found) {
+            NSSet<NSString *> *incoming = found[videoID];
+            NSMutableSet<NSString *> *added = [NSMutableSet set];
+            // shown -> DeArrow title it was wrongly replaced with, to restore.
+            NSMutableDictionary<NSString *, NSString *> *dropped = [NSMutableDictionary dictionary];
+            NSString *knownTitle = nil;
+            BOOL ask = NO;
             @synchronized (ymTranslations) {
                 if (!ymCandidates[videoID]) ymCandidates[videoID] = [NSMutableSet set];
-                [ymCandidates[videoID] unionSet:found[videoID]];
+                [added unionSet:incoming];
+                [added minusSet:ymCandidates[videoID]];
+                [ymCandidates[videoID] unionSet:incoming];
+                for (NSString *candidate in incoming) {
+                    NSString *owner = ymCandidateOwner[candidate];
+                    if (!owner) {
+                        ymCandidateOwner[candidate] = videoID;
+                    } else if (owner.length && ![owner isEqualToString:videoID]) {
+                        // Seen for a second video: channel/generic string.
+                        // Unmap it if an earlier scan already replaced it.
+                        ymCandidateOwner[candidate] = @"";
+                        NSString *old = [self dropDeArrowMappingLockedForShown:candidate];
+                        if (old) dropped[candidate] = old;
+                    }
+                }
+                knownTitle = ymDeArrowTitleByVideo[videoID];
+                if (IS_ENABLED(DeArrowEnabled) && !knownTitle) {
+                    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+                    if (now - [ymDeArrowAskedAt[videoID] doubleValue] >= kYMDeArrowReaskInterval) {
+                        ymDeArrowAskedAt[videoID] = @(now);
+                        ask = YES;
+                    }
+                }
             }
-            // DeArrow title from the shared branding cache/request (DeArrow.x).
-            // Asked on every scan so candidates that arrive later (e.g. the
-            // watch-page title) still get mapped; a cache hit is cheap and
-            // applyDeArrowTitle: only refreshes nodes for new mappings.
+            for (NSString *shown in dropped) [self refreshNodesForShown:shown replacedBy:dropped[shown]];
+            // DeArrow title from the shared branding cache/request (DeArrow.x),
+            // asked once per video per session (see ymDeArrowAskedAt); late
+            // candidates are mapped from the stored title without a request.
             if (IS_ENABLED(DeArrowEnabled)) {
-                [YMDeArrow titleForVideoID:videoID completion:^(NSString *title) {
-                    if (title) dispatch_async(ymQueue, ^{ [self applyDeArrowTitle:title forVideoID:videoID]; });
-                }];
+                if (knownTitle) {
+                    if (added.count) [self applyDeArrowTitle:knownTitle forVideoID:videoID];
+                } else if (ask) {
+                    [YMDeArrow titleForVideoID:videoID completion:^(NSString *title) {
+                        if (!title) return;
+                        @synchronized (ymTranslations) { ymDeArrowTitleByVideo[videoID] = title; }
+                        dispatch_async(ymQueue, ^{ [self applyDeArrowTitle:title forVideoID:videoID]; });
+                    }];
+                }
             }
             if (!IS_ENABLED(NoTranslatedTitles)) continue;
             BOOL fetch = NO, known = NO;
@@ -281,7 +330,7 @@ static NSTimeInterval ymPausedUntil;
                     fetch = YES;
                 }
             }
-            if (known) [self resolve:videoID];
+            if (known) { [self dropChannelDeArrowMappingsForVideoID:videoID]; [self resolve:videoID]; }
             else if (fetch) [self fetch:videoID];
         }
     });
@@ -307,7 +356,7 @@ static NSTimeInterval ymPausedUntil;
                 ymOriginals[videoID] = @[title, channel];
             }
             [self scheduleSave];
-            dispatch_async(ymQueue, ^{ [self resolve:videoID]; });
+            dispatch_async(ymQueue, ^{ [self dropChannelDeArrowMappingsForVideoID:videoID]; [self resolve:videoID]; });
             return;
         }
         if (error || status == 429 || status >= 500) {
@@ -320,7 +369,7 @@ static NSTimeInterval ymPausedUntil;
 }
 
 + (void)resolve:(NSString *)videoID {
-    NSString *shown = nil;
+    NSString *shown = nil, *ambiguousShown = nil, *ambiguousOld = nil;
     @synchronized (ymTranslations) {
         NSArray<NSString *> *original = ymOriginals[videoID];
         NSSet<NSString *> *candidates = ymCandidates[videoID];
@@ -335,43 +384,106 @@ static NSTimeInterval ymPausedUntil;
         NSString *existing = ymTranslations[shown];
         if (existing) {
             if (![existing isEqualToString:title]) {
+                // Ambiguous: drop the mapping and restore nodes already
+                // showing the first original instead of leaving them wrong.
                 [ymAmbiguous addObject:shown];
                 [ymTranslations removeObjectForKey:shown];
+                ambiguousShown = shown;
+                ambiguousOld = existing;
             }
-            return;
+            shown = nil;
+        } else {
+            ymTranslations[shown] = title;
         }
-        ymTranslations[shown] = title;
     }
-    [self refreshNodesForShown:shown];
+    if (ambiguousShown) [self refreshNodesForShown:ambiguousShown replacedBy:ambiguousOld];
+    else if (shown) [self refreshNodesForShown:shown replacedBy:nil];
+}
+
+// Caller holds @synchronized (ymTranslations). Drops the DeArrow mapping
+// for a shown string and bars remapping it; returns the title nodes may
+// currently display so the caller can restore them outside the lock.
++ (NSString *)dropDeArrowMappingLockedForShown:(NSString *)shown {
+    NSString *old = ymDeArrowTitles[shown];
+    if (!old) return nil;
+    [ymDeArrowAmbiguous addObject:shown];
+    [ymDeArrowTitles removeObjectForKey:shown];
+    return old;
+}
+
+// oembed just told us the channel name: if an earlier scan mapped it (or an
+// @handle) to the DeArrow title, unmap and restore those nodes.
++ (void)dropChannelDeArrowMappingsForVideoID:(NSString *)videoID {
+    NSMutableDictionary<NSString *, NSString *> *dropped = [NSMutableDictionary dictionary];
+    @synchronized (ymTranslations) {
+        NSArray<NSString *> *original = ymOriginals[videoID];
+        if (!original) return;
+        NSString *channel = original.count > 1 ? original[1] : nil;
+        for (NSString *shown in ymCandidates[videoID]) {
+            if (![shown hasPrefix:@"@"] &&
+                !(channel.length && [shown caseInsensitiveCompare:channel] == NSOrderedSame)) continue;
+            NSString *old = [self dropDeArrowMappingLockedForShown:shown];
+            if (old) dropped[shown] = old;
+        }
+    }
+    for (NSString *shown in dropped) [self refreshNodesForShown:shown replacedBy:dropped[shown]];
 }
 
 // Map the shown candidates for this video to its DeArrow title. Candidates
 // are accessibility-label prefixes that also appear as standalone text, i.e.
-// the shown (possibly translated) title; several variants (feed vs watch
-// page) can coexist and all are mapped. A candidate that is just a truncated
-// prefix of another candidate at a label separator is skipped: that is how
-// a channel name in "Channel - Title" would otherwise get replaced. The
-// ambiguity rule drops a shown string that would map to two different
-// DeArrow titles.
+// mostly the shown (possibly translated) title; several variants (feed vs
+// watch page) can coexist and all are mapped. But a candidate can also be
+// the channel name/@handle from a byline label, and replacing that
+// everywhere is worse than missing a title, so channel-like candidates are
+// excluded without oembed where possible, mirroring resolve::
+//   - @handles, and the oembed author_name when it is already known;
+//   - a string already seen as a candidate for another video (channel or
+//     generic label; see ymCandidateOwner in addCandidates:);
+//   - a truncated prefix of another candidate at a label separator, i.e.
+//     the channel in "Channel - Title";
+//   - a candidate less than half the longest candidate's length: byline
+//     strings are typically far shorter than the title next to them.
+// The ambiguity rule drops a shown string that would map to two different
+// DeArrow titles, restoring nodes already replaced with the first one.
 + (void)applyDeArrowTitle:(NSString *)title forVideoID:(NSString *)videoID {
     NSMutableArray<NSString *> *changed = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *dropped = [NSMutableDictionary dictionary];
     @synchronized (ymTranslations) {
         NSSet<NSString *> *candidates = ymCandidates[videoID];
+        NSArray<NSString *> *original = ymOriginals[videoID];
+        NSString *channel = original.count > 1 ? original[1] : nil;
+        NSUInteger longest = 0;
+        for (NSString *candidate in candidates) longest = MAX(longest, candidate.length);
         for (NSString *shown in candidates) {
             if ([shown isEqualToString:title] || [ymDeArrowAmbiguous containsObject:shown]) continue;
-            BOOL truncated = NO;
-            for (NSString *other in candidates) {
-                if (other.length <= shown.length || ![other hasPrefix:shown]) continue;
-                NSString *rest = [other substringFromIndex:shown.length];
-                if ([rest hasPrefix:@", "] || [rest hasPrefix:@" - "] || [rest hasPrefix:@" – "] ||
-                    [rest hasPrefix:@" — "] || [rest hasPrefix:@"\n"]) { truncated = YES; break; }
+            NSString *owner = ymCandidateOwner[shown];
+            BOOL excluded = [shown hasPrefix:@"@"] ||
+                (channel.length && [shown caseInsensitiveCompare:channel] == NSOrderedSame) ||
+                (owner && ![owner isEqualToString:videoID]) ||
+                shown.length * 2 < longest;
+            if (!excluded) {
+                for (NSString *other in candidates) {
+                    if (other.length <= shown.length || ![other hasPrefix:shown]) continue;
+                    NSString *rest = [other substringFromIndex:shown.length];
+                    if ([rest hasPrefix:@", "] || [rest hasPrefix:@" - "] || [rest hasPrefix:@" – "] ||
+                        [rest hasPrefix:@" — "] || [rest hasPrefix:@"\n"]) { excluded = YES; break; }
+                }
             }
-            if (truncated) continue;
+            if (excluded) {
+                // Mapped by an earlier scan before this exclusion was
+                // knowable (e.g. the real, longer title had not arrived):
+                // unmap and restore instead of leaving it replaced.
+                if ([ymDeArrowTitles[shown] isEqualToString:title]) {
+                    NSString *old = [self dropDeArrowMappingLockedForShown:shown];
+                    if (old) dropped[shown] = old;
+                }
+                continue;
+            }
             NSString *existing = ymDeArrowTitles[shown];
             if (existing) {
                 if (![existing isEqualToString:title]) {
-                    [ymDeArrowAmbiguous addObject:shown];
-                    [ymDeArrowTitles removeObjectForKey:shown];
+                    NSString *old = [self dropDeArrowMappingLockedForShown:shown];
+                    if (old) dropped[shown] = old;
                 }
                 continue;
             }
@@ -379,13 +491,17 @@ static NSTimeInterval ymPausedUntil;
             [changed addObject:shown];
         }
     }
-    for (NSString *shown in changed) [self refreshNodesForShown:shown];
+    for (NSString *shown in changed) [self refreshNodesForShown:shown replacedBy:nil];
+    for (NSString *shown in dropped) [self refreshNodesForShown:shown replacedBy:dropped[shown]];
 }
 
 // Re-set waiting nodes so the ASTextNode hook re-runs replacementFor: with
 // the mapping that just arrived. A node may currently show the shown title
 // itself or, when NoTranslatedTitles resolved first, the original title.
-+ (void)refreshNodesForShown:(NSString *)shown {
+// With replacedBy set the mapping was just dropped (ambiguity/channel), so
+// nodes displaying that replacement are restored to the shown string and
+// replacementFor: re-picks whatever mapping remains.
++ (void)refreshNodesForShown:(NSString *)shown replacedBy:(NSString *)replaced {
     NSArray<id> *nodes;
     NSString *original;
     @synchronized (ymTranslations) {
@@ -401,7 +517,8 @@ static NSTimeInterval ymPausedUntil;
         for (ASTextNode *node in nodes) {
             NSAttributedString *current = node.attributedText;
             if (!current.length) continue;
-            if (![current.string isEqualToString:shown] && ![current.string isEqualToString:original]) continue;
+            if (![current.string isEqualToString:shown] && ![current.string isEqualToString:original] &&
+                ![current.string isEqualToString:replaced]) continue;
             // Re-setting the shown string (not the original currently on
             // screen) lets replacementFor: pick by priority again.
             node.attributedText = [current.string isEqualToString:shown]
@@ -430,10 +547,11 @@ static NSTimeInterval ymPausedUntil;
             [ymNodes setObject:[string copy] forKey:node];
             return text;
         }
-        // An original-title replacement stays registered while DeArrow is on
-        // so a DeArrow title arriving later can still upgrade this node.
-        if (deArrow && !ymDeArrowTitles[string]) [ymNodes setObject:[string copy] forKey:node];
-        else [ymNodes removeObjectForKey:node];
+        // Replaced nodes stay registered under the shown string (weak keys,
+        // so reuse/death cleans up): a DeArrow title arriving later can
+        // upgrade an original-title node, and a mapping dropped for
+        // ambiguity/channel reasons can restore the node it replaced.
+        [ymNodes setObject:[string copy] forKey:node];
         NSMutableAttributedString *replaced = [text mutableCopy];
         [replaced replaceCharactersInRange:NSMakeRange(0, string.length) withString:replacement];
         return replaced;
@@ -470,6 +588,9 @@ static NSTimeInterval ymPausedUntil;
     ymAmbiguous = [NSMutableSet set];
     ymDeArrowTitles = [NSMutableDictionary dictionary];
     ymDeArrowAmbiguous = [NSMutableSet set];
+    ymDeArrowTitleByVideo = [NSMutableDictionary dictionary];
+    ymDeArrowAskedAt = [NSMutableDictionary dictionary];
+    ymCandidateOwner = [NSMutableDictionary dictionary];
     ymCandidates = [NSMutableDictionary dictionary];
     ymOriginals = [NSMutableDictionary dictionary];
     ymRequested = [NSMutableSet set];

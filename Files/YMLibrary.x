@@ -7,6 +7,8 @@
 extern NSArray<NSDictionary *> *YMSidecarCaptionTracksForVideoURL(NSURL *videoURL);
 extern void YMDeleteSidecarCaptionsForVideoURL(NSURL *videoURL);
 extern void YMMoveSidecarCaptionsForVideoURL(NSURL *oldVideoURL, NSURL *newVideoURL);
+// Foo.mp4 and Foo.mkv share basename-keyed sidecars (captions, .jpg).
+extern BOOL YMDownloadBasenameHasOtherMediaFile(NSURL *videoURL);
 extern NSString *YMDualTargetLanguageCode(void);
 extern NSString *YMDualBaseLanguageCode(NSString *code);
 extern NSArray *YMDualCuesFromVTTData(NSData *data);
@@ -228,7 +230,11 @@ static NSString * const kYMLibraryPositionsDefaultsKey = @"YouModLibraryPlayback
 }
 
 + (void)deleteThumbnailsForFile:(NSURL *)fileURL {
-    [[NSFileManager defaultManager] removeItemAtURL:[YMLibraryHelpers siblingThumbnailURL:fileURL] error:nil];
+    // The sibling .jpg is shared with a same-basename file (Foo.mkv
+    // next to Foo.mp4); only the last one takes it. The generated
+    // cache entry is keyed by full file name, so it is always ours.
+    if (!YMDownloadBasenameHasOtherMediaFile(fileURL))
+        [[NSFileManager defaultManager] removeItemAtURL:[YMLibraryHelpers siblingThumbnailURL:fileURL] error:nil];
     [[NSFileManager defaultManager] removeItemAtURL:[YMLibraryHelpers generatedThumbCacheURL:fileURL] error:nil];
 }
 
@@ -4556,15 +4562,22 @@ static UIView *YMFindView(UIView *root, Class cls) {
     if ([fm fileExistsAtPath:newPath]) return NO;
 
     if (![fm moveItemAtPath:row.path toPath:newPath error:nil]) return NO;
-
-    // Follow along with the sibling .jpg and drop the stale generated-thumb cache entry.
-    NSString *oldSibling = [[row.path stringByDeletingPathExtension] stringByAppendingPathExtension:@"jpg"];
-    NSString *newSibling = [[newPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"jpg"];
-    if ([fm fileExistsAtPath:oldSibling]) [fm moveItemAtPath:oldSibling toPath:newSibling error:nil];
-    [fm removeItemAtPath:[YMLibraryHelpers generatedThumbCacheURL:[NSURL fileURLWithPath:row.path]].path error:nil];
-
     NSURL *oldURL = [NSURL fileURLWithPath:row.path];
     NSURL *newURL = [NSURL fileURLWithPath:newPath];
+
+    // Follow along with the sibling .jpg and drop the stale generated-thumb cache entry.
+    // Shared with a same-basename sibling file: copy, don't move; never
+    // overwrite a .jpg already owned by the target basename.
+    NSString *oldSibling = [[row.path stringByDeletingPathExtension] stringByAppendingPathExtension:@"jpg"];
+    NSString *newSibling = [[newPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"jpg"];
+    if ([fm fileExistsAtPath:oldSibling] && ![fm fileExistsAtPath:newSibling]) {
+        if (YMDownloadBasenameHasOtherMediaFile(oldURL))
+            [fm copyItemAtPath:oldSibling toPath:newSibling error:nil];
+        else
+            [fm moveItemAtPath:oldSibling toPath:newSibling error:nil];
+    }
+    [fm removeItemAtPath:[YMLibraryHelpers generatedThumbCacheURL:[NSURL fileURLWithPath:row.path]].path error:nil];
+
     YMMoveSidecarCaptionsForVideoURL(oldURL, newURL);
     NSDictionary *metadata = [YMLibraryHelpers metadataForURL:oldURL];
     if (metadata.count > 0) [YMLibraryHelpers setMetadataForURL:newURL entry:metadata];

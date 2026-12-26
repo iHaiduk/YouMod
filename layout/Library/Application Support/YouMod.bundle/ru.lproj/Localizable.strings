@@ -1048,3 +1048,10 @@
 "BOOKMARKS_EMPTY" = "Закладок пока нет. Нажми кнопку закладки в плеере, чтобы сохранить момент с заметкой.";
 "BOOKMARK_EDIT_NOTE" = "Изменить заметку";
 "BOOKMARK_COPY_LINK" = "Копировать ссылку с таймкодом";
+"BOOKMARK_SAVED" = "Закладка сохранена";
+"BOOKMARK_ALREADY_SAVED" = "Закладка на этом моменте уже есть";
+"BOOKMARK_NO_VIDEO" = "Нет видео для закладки";
+"BOOKMARK_EXPORT_TEXT" = "Экспорт текстом";
+"BOOKMARK_EXPORT_JSON" = "Экспорт в JSON";
+"BOOKMARK_LINK_COPIED" = "Ссылка скопирована";
+"LIBRARY_PLAYER_DUAL_CAPTIONS" = "Двойные субтитры";

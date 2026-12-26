@@ -38,6 +38,7 @@ static const NSTimeInterval YMShortsImmersiveFade = 0.35;
 
 static const void *kYMImmersiveOriginalAlpha = &kYMImmersiveOriginalAlpha;
 static const void *kYMImmersiveGesturesAttached = &kYMImmersiveGesturesAttached;
+static const void *kYMImmersiveRehideScheduled = &kYMImmersiveRehideScheduled;
 
 @interface YMShortsImmersiveManager : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
@@ -152,18 +153,50 @@ static const void *kYMImmersiveGesturesAttached = &kYMImmersiveGesturesAttached;
     }
 }
 
+- (void)applyHiddenAlphaToChromeView:(UIView *)view {
+    if (view.alpha <= 0.01) return;
+    if (!objc_getAssociatedObject(view, kYMImmersiveOriginalAlpha)) {
+        objc_setAssociatedObject(view, kYMImmersiveOriginalAlpha, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    view.alpha = 0;
+}
+
+// Re-apply the hidden alpha once the fade guard expires. Without this, a
+// reused cell whose alpha native code reset during the guard window stays
+// visible while chromeHidden=YES (and the pivot bar stays hidden).
+- (void)scheduleChromeRehide:(UIView *)view after:(NSTimeInterval)delay {
+    if (objc_getAssociatedObject(view, kYMImmersiveRehideScheduled)) return;
+    objc_setAssociatedObject(view, kYMImmersiveRehideScheduled, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak typeof(self) weakSelf = self;
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *chromeView = weakView;
+        if (!chromeView) return;
+        objc_setAssociatedObject(chromeView, kYMImmersiveRehideScheduled, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        YMShortsImmersiveManager *manager = weakSelf;
+        if (!manager || !manager.chromeHidden) return;
+        if (manager.animating) {
+            [manager scheduleChromeRehide:chromeView after:0.1];
+            return;
+        }
+        [manager applyHiddenAlphaToChromeView:chromeView];
+    });
+}
+
 - (void)noteChromeView:(UIView *)view {
     if (!view) return;
     [self.chrome addObject:view];
     // Native code may reset alpha on cell reuse / layout while we are hidden.
-    if (!self.chromeHidden || self.animating) return;
-    if ([NSDate timeIntervalSinceReferenceDate] - self.lastTransitionAt < YMShortsImmersiveFade + 0.05) return;
-    if (view.alpha > 0.01) {
-        if (!objc_getAssociatedObject(view, kYMImmersiveOriginalAlpha)) {
-            objc_setAssociatedObject(view, kYMImmersiveOriginalAlpha, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        view.alpha = 0;
+    if (!self.chromeHidden || view.alpha <= 0.01) return;
+    NSTimeInterval elapsed = [NSDate timeIntervalSinceReferenceDate] - self.lastTransitionAt;
+    if (self.animating || elapsed < YMShortsImmersiveFade + 0.05) {
+        // Do not store a mid-fade alpha as the original, but do not drop
+        // the re-hide either: re-apply after the guard window.
+        NSTimeInterval delay = YMShortsImmersiveFade + 0.07 - elapsed;
+        [self scheduleChromeRehide:view after:delay > 0.05 ? delay : 0.05];
+        return;
     }
+    [self applyHiddenAlphaToChromeView:view];
 }
 
 #pragma mark - Hide / show
@@ -211,8 +244,17 @@ static const void *kYMImmersiveGesturesAttached = &kYMImmersiveGesturesAttached;
                          animations:apply
                          completion:^(BOOL finished) {
                              weakSelf.animating = NO;
-                             // A re-hide during fade-in keeps the stored alphas.
-                             if (!weakSelf.chromeHidden) clearStored();
+                             if (weakSelf.chromeHidden) {
+                                 // Native code may have reset a reused
+                                 // cell's alpha mid-fade; re-apply now
+                                 // that the guard window is over.
+                                 for (UIView *view in weakSelf.chrome.allObjects) {
+                                     [weakSelf applyHiddenAlphaToChromeView:view];
+                                 }
+                             } else {
+                                 // A re-hide during fade-in keeps the stored alphas.
+                                 clearStored();
+                             }
                          }];
     } else {
         apply();
