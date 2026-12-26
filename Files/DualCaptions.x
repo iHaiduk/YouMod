@@ -33,8 +33,13 @@ static NSArray<NSLayoutConstraint *> *YMDualConstraints;
 static NSArray<YMDualCue *> *YMDualCues;
 static NSString *YMDualVideoID;
 static NSString *YMDualTargetLang;
+static NSString *YMDualOriginalLang;
 static NSUInteger YMDualFetchGeneration;
 static NSTimeInterval YMDualLastTick;
+
+static NSString *YMDualBaseLang(NSString *code) {
+    return [[code componentsSeparatedByString:@"-"].firstObject lowercaseString] ?: @"";
+}
 
 static NSString *YMDualTargetLanguage(void) {
     NSString *picked = [YMLanguageStore codesForKey:DualCaptionLangs].firstObject;
@@ -94,6 +99,7 @@ static void YMDualReset(void) {
     YMDualCues = nil;
     YMDualVideoID = nil;
     YMDualTargetLang = nil;
+    YMDualOriginalLang = nil;
     YMDualHide();
 }
 
@@ -106,9 +112,15 @@ static NSURL *YMDualCaptionURL(YTPlayerViewController *player, NSString *target)
     if (tracks.count == 0) return nil;
     YMCaptionTrack *targetTrack = nil;
     YMCaptionTrack *baseTrack = nil;
+    // Translate from the track the user picked as the original row, so
+    // changing the original changes what the translation is made from.
+    NSString *originalLang = nil;
+    @try { originalLang = [[player.activeVideo activeCaptionTrack] languageCode]; } @catch (id ex) {}
     for (YMCaptionTrack *track in tracks) {
-        if ([track.languageCode isEqualToString:target]) {
+        if ([YMDualBaseLang(track.languageCode) isEqualToString:YMDualBaseLang(target)]) {
             if (!targetTrack) targetTrack = track;
+        } else if ([YMDualBaseLang(track.languageCode) isEqualToString:YMDualBaseLang(originalLang)]) {
+            baseTrack = track;
         } else if (!baseTrack) {
             baseTrack = track;
         }
@@ -120,16 +132,20 @@ static NSURL *YMDualCaptionURL(YTPlayerViewController *player, NSString *target)
 }
 
 static void YMDualFetch(YTPlayerViewController *player) {
-    if (!IS_ENABLED(DualCaptions)) { YMDualReset(); return; }
+    if (!IS_ENABLED(DualCaptions) || IS_ENABLED(DualCaptionTranslationOff)) { YMDualReset(); return; }
     NSString *videoID = nil;
     @try { videoID = [player contentVideoID] ?: [player currentVideoID]; } @catch (id ex) {}
     NSString *target = YMDualTargetLanguage();
+    NSString *original = nil;
+    @try { original = [[player.activeVideo activeCaptionTrack] languageCode]; } @catch (id ex) {}
     if (videoID.length == 0) return;
-    if ([videoID isEqualToString:YMDualVideoID] && [target isEqualToString:YMDualTargetLang] && YMDualCues) return;
+    if ([videoID isEqualToString:YMDualVideoID] && [target isEqualToString:YMDualTargetLang] &&
+        [YMDualBaseLang(original) isEqualToString:YMDualBaseLang(YMDualOriginalLang)] && YMDualCues) return;
     NSURL *url = YMDualCaptionURL(player, target);
     if (!url) { YMDualReset(); return; }
     YMDualVideoID = [videoID copy];
     YMDualTargetLang = [target copy];
+    YMDualOriginalLang = [original copy];
     YMDualCues = nil;
     NSUInteger generation = ++YMDualFetchGeneration;
     [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -238,113 +254,293 @@ static void YMDualRefresh(YTPlayerViewController *player) {
     if (IS_ENABLED(DualCaptions)) YMDualFetch(player);
 }
 
+// Two explicit, independent checkmark sections: "Original" (native row)
+// and "Translation" (our overlay). The sheet stays open after a pick so
+// both can be chosen in one visit; every pick applies to the playing
+// video immediately.
+@interface YMDualCaptionsMenuController : UITableViewController
+@property (nonatomic, strong) YTPlayerViewController *player;
+@property (nonatomic, strong) NSArray *nativeTracks;   // YT caption track objects
+@end
+
+@implementation YMDualCaptionsMenuController
+
+- (NSArray<NSString *> *)languages {
+    NSMutableArray<NSString *> *languages =
+        [@[@"ru", @"en", @"uk", @"es", @"de", @"fr", @"pt", @"it", @"ja", @"ko", @"zh", @"ar", @"tr", @"pl"] mutableCopy];
+    NSString *target = YMDualBaseLang(YMDualTargetLanguage());
+    if (target.length && ![languages containsObject:target]) [languages insertObject:target atIndex:0];
+    return languages;
+}
+
+- (id)activeTrack {
+    id track = nil;
+    @try { track = [self.player.activeVideo activeCaptionTrack]; } @catch (id ex) {}
+    return track;
+}
+
+- (NSString *)languageName:(NSString *)code {
+    return [[NSLocale currentLocale] localizedStringForLanguageCode:code] ?: code;
+}
+
+// Turning dual captions on must show both rows right away: if the native
+// row is off, switch it to a track that is not the translation language.
+- (void)ensureOriginalTrack {
+    if (self.nativeTracks.count == 0) return;
+    NSString *target = YMDualBaseLang(YMDualTargetLanguage());
+    NSString *activeCode = nil;
+    @try { activeCode = [[self activeTrack] languageCode]; } @catch (id ex) {}
+    // Already on a track that differs from the translation: keep it.
+    if ([self activeTrack] && ![YMDualBaseLang(activeCode) isEqualToString:target]) return;
+    id pick = nil;
+    for (id track in self.nativeTracks) {
+        NSString *code = nil;
+        @try { code = [track languageCode]; } @catch (id ex) {}
+        if (code.length && ![YMDualBaseLang(code) isEqualToString:target]) { pick = track; break; }
+    }
+    if (!pick) pick = [self activeTrack] ?: self.nativeTracks.firstObject;
+    @try { [self.player.activeVideo setActiveCaptionTrack:pick source:0]; } @catch (id ex) {}
+}
+
+- (void)setDualEnabled:(BOOL)enabled {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:enabled forKey:DualCaptions];
+    if (enabled) {
+        [defaults setBool:NO forKey:DualCaptionTranslationOff];
+        [self ensureOriginalTrack];
+    }
+    YMDualRefresh(self.player);
+    [self.tableView reloadData];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LOC(@"DUAL_CAPTIONS");
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self action:@selector(doneTapped)];
+    @try { self.nativeTracks = [self.player.activeVideo availableCaptionTracks] ?: @[]; }
+    @catch (id ex) { self.nativeTracks = @[]; }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // Tracks may load after the menu opens; never show a stale snapshot.
+    @try { self.nativeTracks = [self.player.activeVideo availableCaptionTracks] ?: @[]; }
+    @catch (id ex) {}
+    [self.tableView reloadData];
+}
+
+- (void)doneTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+// Sections: 0 dual on/off + hint, 1 original, 2 translation, 3 style
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case 1: return LOC(@"DUAL_CAPTIONS_ORIGINAL_SECTION");
+        case 2: return LOC(@"DUAL_CAPTIONS_TRANSLATION_SECTION");
+        case 3: return LOC(@"DUAL_CAPTIONS_STYLE_SECTION");
+        default: return LOC(@"DUAL_CAPTIONS_HINT");
+    }
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    switch (section) {
+        case 0: return 1;
+        case 1: return self.nativeTracks.count ? (NSInteger)self.nativeTracks.count + 1 : 1;
+        case 2: return (NSInteger)[self languages].count + 1;
+        default: return 5;
+    }
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"dual"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"dual"];
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.detailTextLabel.text = nil;
+    cell.textLabel.textColor = [UIColor labelColor];
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL enabled = IS_ENABLED(DualCaptions);
+    switch (indexPath.section) {
+        case 0:
+            cell.textLabel.text = LOC(@"DUAL_CAPTIONS");
+            cell.detailTextLabel.text = enabled ? LOC(@"DUAL_CAPTIONS_ON") : LOC(@"DUAL_CAPTIONS_OFF");
+            cell.accessoryType = enabled ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+            break;
+        case 1: {
+            if (self.nativeTracks.count == 0) {
+                cell.textLabel.text = LOC(@"DUAL_CAPTIONS_NO_TRACKS");
+                cell.textLabel.textColor = [UIColor secondaryLabelColor];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                break;
+            }
+            if (indexPath.row == 0) {
+                cell.textLabel.text = LOC(@"DUAL_CAPTIONS_OFF");
+                if (![self activeTrack]) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+                break;
+            }
+            id track = self.nativeTracks[indexPath.row - 1];
+            NSString *code = nil, *name = nil;
+            @try { code = [track languageCode]; } @catch (id ex) {}
+            @try { name = [track displayName]; } @catch (id ex) {}
+            cell.textLabel.text = name.length ? name : [self languageName:code ?: @""];
+            cell.detailTextLabel.text = code;
+            id active = [self activeTrack];
+            NSString *activeCode = nil, *activeVSSID = nil, *vssid = nil;
+            @try { activeCode = [active languageCode]; } @catch (id ex) {}
+            @try { activeVSSID = [active VSSID]; } @catch (id ex) {}
+            @try { vssid = [track VSSID]; } @catch (id ex) {}
+            BOOL sameTrack = track == active ||
+                (code.length && [code isEqualToString:activeCode] &&
+                 (!vssid.length || !activeVSSID.length || [vssid isEqualToString:activeVSSID]));
+            if (sameTrack) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+            break;
+        }
+        case 2: {
+            BOOL translationOff = IS_ENABLED(DualCaptionTranslationOff);
+            if (self.nativeTracks.count == 0 && indexPath.row > 0) {
+                cell.textLabel.textColor = [UIColor secondaryLabelColor];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+            if (indexPath.row == 0) {
+                cell.textLabel.text = LOC(@"DUAL_CAPTIONS_OFF");
+                if (!enabled || translationOff) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+                break;
+            }
+            NSString *code = [self languages][indexPath.row - 1];
+            cell.textLabel.text = [self languageName:code];
+            cell.detailTextLabel.text = code;
+            if (enabled && !translationOff && [code isEqualToString:YMDualBaseLang(YMDualTargetLanguage())])
+                cell.accessoryType = UITableViewCellAccessoryCheckmark;
+            break;
+        }
+        default: {
+            NSArray<NSString *> *positions = @[LOC(@"DUAL_CAPTIONS_ABOVE"), LOC(@"DUAL_CAPTIONS_TOP"), LOC(@"DUAL_CAPTIONS_CENTER")];
+            NSArray<NSString *> *backgrounds = @[LOC(@"DUAL_CAPTIONS_BG_NONE"), LOC(@"DUAL_CAPTIONS_BG_TRANSLUCENT"), LOC(@"DUAL_CAPTIONS_BG_DARK")];
+            NSInteger background = [defaults objectForKey:DualCaptionBackground]
+                ? [defaults integerForKey:DualCaptionBackground] : 1;
+            CGFloat size = [defaults floatForKey:DualCaptionSize];
+            if (size < 10 || size > 24) size = 13;
+            switch (indexPath.row) {
+                case 0:
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_POSITION");
+                    cell.detailTextLabel.text = positions[MIN(MAX(INTFORVAL(DualCaptionPosition), 0), 2)];
+                    break;
+                case 1:
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_BACKGROUND");
+                    cell.detailTextLabel.text = backgrounds[MIN(MAX(background, 0), 2)];
+                    break;
+                case 2:
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_SMALLER");
+                    cell.detailTextLabel.text = [NSString stringWithFormat:@"%.0f", size];
+                    break;
+                case 3:
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_BIGGER");
+                    cell.detailTextLabel.text = [NSString stringWithFormat:@"%.0f", size];
+                    break;
+                default:
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_TRANSCRIPT");
+                    break;
+            }
+            break;
+        }
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    switch (indexPath.section) {
+        case 0:
+            [self setDualEnabled:!IS_ENABLED(DualCaptions)];
+            return;
+        case 1: {
+            if (self.nativeTracks.count == 0) return;
+            id track = indexPath.row == 0 ? nil : self.nativeTracks[indexPath.row - 1];
+            @try { [self.player.activeVideo setActiveCaptionTrack:track source:0]; } @catch (id ex) {}
+            // Same language in both rows shows the same text twice: move
+            // the translation to the device language (or English).
+            NSString *code = nil;
+            @try { code = [track languageCode]; } @catch (id ex) {}
+            if (code.length && IS_ENABLED(DualCaptions) && !IS_ENABLED(DualCaptionTranslationOff) &&
+                [YMDualBaseLang(code) isEqualToString:YMDualBaseLang(YMDualTargetLanguage())]) {
+                NSString *device = YMDualBaseLang([NSLocale preferredLanguages].firstObject);
+                NSString *next = [device isEqualToString:YMDualBaseLang(code)] || !device.length
+                    ? ([YMDualBaseLang(code) isEqualToString:@"en"] ? @"ru" : @"en") : device;
+                [YMLanguageStore saveCodes:@[next] forKey:DualCaptionLangs];
+            }
+            // Translation is made from the original track: refetch it.
+            if (IS_ENABLED(DualCaptions)) YMDualRefresh(self.player);
+            break;
+        }
+        case 2: {
+            if (indexPath.row > 0 && self.nativeTracks.count == 0) return;
+            if (indexPath.row == 0) {
+                [defaults setBool:YES forKey:DualCaptionTranslationOff];
+                YMDualRefresh(self.player);
+                break;
+            }
+            NSString *code = [self languages][indexPath.row - 1];
+            [YMLanguageStore saveCodes:@[code] forKey:DualCaptionLangs];
+            [defaults setBool:NO forKey:DualCaptionTranslationOff];
+            [defaults setBool:YES forKey:DualCaptions];
+            [self ensureOriginalTrack];
+            YMDualRefresh(self.player);
+            break;
+        }
+        default: {
+            switch (indexPath.row) {
+                case 0:
+                    [defaults setInteger:(INTFORVAL(DualCaptionPosition) + 1) % 3 forKey:DualCaptionPosition];
+                    break;
+                case 1: {
+                    NSInteger background = [defaults objectForKey:DualCaptionBackground]
+                        ? [defaults integerForKey:DualCaptionBackground] : 1;
+                    [defaults setInteger:(background + 1) % 3 forKey:DualCaptionBackground];
+                    YMDualApplyStyle();
+                    break;
+                }
+                case 2: case 3: {
+                    CGFloat size = [defaults floatForKey:DualCaptionSize];
+                    if (size < 10 || size > 24) size = 13;
+                    size += indexPath.row == 2 ? -1 : 1;
+                    [defaults setFloat:MIN(MAX(size, 10), 24) forKey:DualCaptionSize];
+                    YMDualApplyStyle();
+                    break;
+                }
+                default: {
+                    [self dismissViewControllerAnimated:YES completion:^{
+                        @try {
+                            id overlay = [self.player activeVideoPlayerOverlay];
+                            id cvc = [overlay valueForKey:@"_captionOverlayViewController"];
+                            if (cvc) [YMOverlayHelpers showTranscript:cvc];
+                        } @catch (id ex) {}
+                    }];
+                    return;
+                }
+            }
+            break;
+        }
+    }
+    [tableView reloadData];
+}
+
+@end
+
 void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceView) {
     UIViewController *presenter = sourceView._viewControllerForAncestor ?: (UIViewController *)player;
     if (!presenter) return;
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    BOOL enabled = IS_ENABLED(DualCaptions);
-    NSString *target = YMDualTargetLanguage();
-
-    UIAlertController *menu = [UIAlertController alertControllerWithTitle:LOC(@"DUAL_CAPTIONS")
-                                                                  message:nil
-                                                           preferredStyle:UIAlertControllerStyleActionSheet];
-    [menu addAction:[UIAlertAction actionWithTitle:enabled ? LOC(@"DUAL_CAPTIONS_TURN_OFF") : LOC(@"DUAL_CAPTIONS_TURN_ON")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        [defaults setBool:!enabled forKey:DualCaptions];
-        YMDualRefresh(player);
-    }]];
-
-    // Translation language (second row)
-    NSArray<NSString *> *languages = @[@"ru", @"en", @"uk", @"es", @"de", @"fr", @"pt", @"it", @"ja", @"ko", @"zh", @"ar", @"tr", @"pl"];
-    for (NSString *code in languages) {
-        NSString *name = [[NSLocale currentLocale] localizedStringForLanguageCode:code] ?: code;
-        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_LANG"), name,
-                           [code isEqualToString:target] ? @" ✓" : @""];
-        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [YMLanguageStore saveCodes:@[code] forKey:DualCaptionLangs];
-            [defaults setBool:YES forKey:DualCaptions];
-            YMDualRefresh(player);
-        }]];
-    }
-
-    // Original track (native row)
-    NSArray *nativeTracks = nil;
-    id activeTrack = nil;
-    @try {
-        nativeTracks = [player.activeVideo availableCaptionTracks];
-        activeTrack = [player.activeVideo activeCaptionTrack];
-    } @catch (id ex) {}
-    for (id track in nativeTracks) {
-        NSString *code = nil;
-        @try { code = [track languageCode]; } @catch (id ex) {}
-        if (code.length == 0) continue;
-        NSString *name = [[NSLocale currentLocale] localizedStringForLanguageCode:code] ?: code;
-        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_ORIGINAL"), name,
-                           track == activeTrack ? @" ✓" : @""];
-        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            @try { [player.activeVideo setActiveCaptionTrack:track source:0]; } @catch (id ex) {}
-        }]];
-    }
-    if (nativeTracks.count > 0) {
-        [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_ORIGINAL_OFF")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            @try { [player.activeVideo setActiveCaptionTrack:nil source:0]; } @catch (id ex) {}
-        }]];
-    }
-
-    // Position / background / size, applied live and saved to the same prefs
-    NSArray<NSString *> *positions = @[LOC(@"DUAL_CAPTIONS_ABOVE"), LOC(@"DUAL_CAPTIONS_TOP"), LOC(@"DUAL_CAPTIONS_CENTER")];
-    for (NSInteger i = 0; i < (NSInteger)positions.count; i++) {
-        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_POSITION"), positions[i],
-                           INTFORVAL(DualCaptionPosition) == i ? @" ✓" : @""];
-        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [defaults setInteger:i forKey:DualCaptionPosition];
-        }]];
-    }
-    NSArray<NSString *> *backgrounds = @[LOC(@"DUAL_CAPTIONS_BG_NONE"), LOC(@"DUAL_CAPTIONS_BG_TRANSLUCENT"), LOC(@"DUAL_CAPTIONS_BG_DARK")];
-    NSInteger currentBackground = [defaults objectForKey:DualCaptionBackground]
-        ? [defaults integerForKey:DualCaptionBackground] : 1;
-    for (NSInteger i = 0; i < (NSInteger)backgrounds.count; i++) {
-        NSString *title = [NSString stringWithFormat:@"%@: %@%@", LOC(@"DUAL_CAPTIONS_BACKGROUND"), backgrounds[i],
-                           currentBackground == i ? @" ✓" : @""];
-        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [defaults setInteger:i forKey:DualCaptionBackground];
-            YMDualApplyStyle();
-        }]];
-    }
-    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_SMALLER") style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        CGFloat size = [defaults floatForKey:DualCaptionSize];
-        if (size < 10 || size > 24) size = 13;
-        [defaults setFloat:MAX(10, size - 1) forKey:DualCaptionSize];
-        YMDualApplyStyle();
-    }]];
-    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_BIGGER") style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        CGFloat size = [defaults floatForKey:DualCaptionSize];
-        if (size < 10 || size > 24) size = 13;
-        [defaults setFloat:MIN(24, size + 1) forKey:DualCaptionSize];
-        YMDualApplyStyle();
-    }]];
-
-    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"DUAL_CAPTIONS_TRANSCRIPT") style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        @try {
-            id overlay = [player activeVideoPlayerOverlay];
-            id cvc = [overlay valueForKey:@"_captionOverlayViewController"];
-            if (cvc) [YMOverlayHelpers showTranscript:cvc];
-        } @catch (id ex) {}
-    }]];
-    [menu addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleCancel handler:nil]];
-    menu.popoverPresentationController.sourceView = sourceView;
-    menu.popoverPresentationController.sourceRect = sourceView.bounds;
-    [presenter presentViewController:menu animated:YES completion:nil];
+    YMDualCaptionsMenuController *menu =
+        [[YMDualCaptionsMenuController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    menu.player = player;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:menu];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    nav.popoverPresentationController.sourceView = sourceView;
+    nav.popoverPresentationController.sourceRect = sourceView.bounds;
+    [presenter presentViewController:nav animated:YES completion:nil];
 }
 
 static void YMDualTick(YTPlayerViewController *player) {
