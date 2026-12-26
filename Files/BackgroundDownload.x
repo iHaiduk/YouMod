@@ -14,7 +14,7 @@
 #import <UserNotifications/UserNotifications.h>
 
 static AVAudioPlayer *YMBGSilentPlayer;
-static UIBackgroundTaskIdentifier YMBGTask = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier YMBGTask; // set to UIBackgroundTaskInvalid in %ctor
 static BOOL YMBGWasBusy;
 
 static NSData *YMBGSilentWAV(void) {
@@ -102,6 +102,7 @@ static void YMBGTick(void) {
 }
 
 %ctor {
+    YMBGTask = UIBackgroundTaskInvalid;
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{ BackgroundDownload: @YES }];
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
