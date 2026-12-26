@@ -7,7 +7,7 @@ TARGET := iphone:clang:latest:15.0
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = YouMod
-$(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation AVFoundation AVKit AudioToolbox MediaPlayer LocalAuthentication PhotosUI
+$(TWEAK_NAME)_FRAMEWORKS = UIKit Foundation AVFoundation AVKit AudioToolbox MediaPlayer LocalAuthentication PhotosUI UserNotifications
 $(TWEAK_NAME)_CFLAGS = -fobjc-arc -Wno-unguarded-availability-new
 $(TWEAK_NAME)_FILES = $(wildcard Files/*.x)
 

@@ -10,6 +10,10 @@ static NSString *YMQLoc(NSString *key, NSString *fallback) {
 
 static NSString * const kYMQueueChanged = @"YMDownloadQueueChanged";
 static NSString * const kYMQueuePrefKey = @"YMDownloadQueueLastPreference";
+// Unfinished jobs survive an app restart (kill, crash, update): they are
+// serialized here and restored as queued on the next launch. The SABR
+// capture is not persisted — the resolver re-resolves each job anyway.
+static NSString * const kYMQueuePersistKey = @"YMDownloadQueuePersistedJobs";
 // A failed download is restarted from the beginning this many times before the row shows the error.
 static const int kYMQueueAutoRetries = 2;
 
@@ -99,11 +103,93 @@ static NSURL *YMBestThumbnail(id playerData) {
 
 + (instancetype)shared {
     static YMDownloadQueueManager *m; static dispatch_once_t once;
-    dispatch_once(&once, ^{ m = [YMDownloadQueueManager new]; m->_jobs = [NSMutableArray array]; });
+    dispatch_once(&once, ^{
+        m = [YMDownloadQueueManager new];
+        m->_jobs = [NSMutableArray array];
+        [m restorePersistedJobs];
+    });
     return m;
 }
 
-- (void)changed { [[NSNotificationCenter defaultCenter] postNotificationName:kYMQueueChanged object:nil]; }
+- (void)changed {
+    [self persistJobs];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kYMQueueChanged object:nil];
+}
+
+- (void)persistJobs {
+    // changed() also fires on every progress tick; only rewrite when the
+    // job set or a state actually changed.
+    NSMutableString *signature = [NSMutableString string];
+    for (YMQueueJob *j in self.jobs) [signature appendFormat:@"%@:%ld;", j.videoID, (long)j.state];
+    static NSString *lastSignature;
+    if ([signature isEqualToString:lastSignature]) return;
+    lastSignature = [signature copy];
+    NSMutableArray<NSDictionary *> *saved = [NSMutableArray array];
+    for (YMQueueJob *j in self.jobs) {
+        if (j.state == YMQueueStateDone || j.state == YMQueueStateCancelled) continue;
+        NSMutableArray<NSDictionary *> *captions = [NSMutableArray array];
+        for (YMCaptionTrack *t in j.captions) {
+            [captions addObject:@{@"name": t.name ?: @"", @"languageCode": t.languageCode ?: @"",
+                                  @"vttURL": t.vttURL ?: @""}];
+        }
+        [saved addObject:@{
+            @"videoID": j.videoID ?: @"", @"title": j.title ?: @"", @"channel": j.channel ?: @"",
+            @"thumbnailURL": j.thumbnailURL.absoluteString ?: @"",
+            @"destination": @(j.destination), @"isShorts": @(j.isShorts),
+            @"preference": j.preference ?: @{}, @"audioKeys": j.audioKeys ?: @[],
+            @"captions": captions, @"state": @(j.state),
+        }];
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (saved.count > 0) [defaults setObject:saved forKey:kYMQueuePersistKey];
+    else [defaults removeObjectForKey:kYMQueuePersistKey];
+}
+
+- (void)restorePersistedJobs {
+    NSArray<NSDictionary *> *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kYMQueuePersistKey];
+    for (NSDictionary *entry in saved) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSString *videoID = entry[@"videoID"];
+        if (![videoID isKindOfClass:[NSString class]] || videoID.length == 0) continue;
+        YMQueueJob *job = [YMQueueJob new];
+        job.videoID = videoID;
+        job.title = [entry[@"title"] isKindOfClass:[NSString class]] && [entry[@"title"] length] ? entry[@"title"] : videoID;
+        job.channel = [entry[@"channel"] isKindOfClass:[NSString class]] ? entry[@"channel"] : nil;
+        NSString *thumb = entry[@"thumbnailURL"];
+        if ([thumb isKindOfClass:[NSString class]] && thumb.length) job.thumbnailURL = [NSURL URLWithString:thumb];
+        job.destination = (YMDownloadDestination)[entry[@"destination"] integerValue];
+        job.isShorts = [entry[@"isShorts"] boolValue];
+        job.preference = [entry[@"preference"] isKindOfClass:[NSDictionary class]] && [entry[@"preference"] count]
+            ? entry[@"preference"] : YMDefaultPreference();
+        job.audioKeys = [entry[@"audioKeys"] isKindOfClass:[NSArray class]] ? entry[@"audioKeys"] : @[];
+        NSMutableArray<YMCaptionTrack *> *captions = [NSMutableArray array];
+        for (NSDictionary *c in entry[@"captions"]) {
+            if (![c isKindOfClass:[NSDictionary class]]) continue;
+            YMCaptionTrack *t = [YMCaptionTrack new];
+            t.name = c[@"name"]; t.languageCode = c[@"languageCode"]; t.vttURL = c[@"vttURL"];
+            if (t.vttURL.length) [captions addObject:t];
+        }
+        job.captions = captions;
+        // A job that was running when the app died starts over; a failed one
+        // stays failed so the user sees it and can retry manually.
+        job.state = [entry[@"state"] integerValue] == YMQueueStateFailed ? YMQueueStateFailed : YMQueueStateQueued;
+        [self.jobs addObject:job];
+    }
+    if (self.jobs.count == 0) return;
+    // The resolver needs a playback template, captured from the first played
+    // video. Poll for it instead of failing restored jobs right away.
+    __weak YMDownloadQueueManager *weakSelf = self;
+    __block int attempts = 0;
+    __block void (^waitForTemplate)(void) = ^{
+        YMDownloadQueueManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if ([YMPlayerResolver templateReady]) { [strongSelf pump]; return; }
+        if (++attempts < 120) // ~10 minutes of foreground time
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), waitForTemplate);
+    };
+    dispatch_async(dispatch_get_main_queue(), waitForTemplate);
+}
 
 // Waiting or downloading (finished and failed rows don't count).
 - (BOOL)isPending:(NSString *)videoID {
