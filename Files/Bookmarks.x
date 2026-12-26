@@ -618,7 +618,7 @@ static void YMBMPresentSavedConfirmation(NSString *message) {
         if (!presenter || [presenter isKindOfClass:UIAlertController.class]) return;
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:message
                                                                        message:YMBMLoc(@"BOOKMARK_SAVED_HINT",
-                                                                                       @"Find it anytime: profile, Bookmarks above History, or the player gear menu.")
+                                                                                       @"Find it anytime: profile, bookmark icon next to your name, or the player gear menu.")
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:YMBMLoc(@"BOOKMARK_OPEN", @"Open")
                                                   style:UIAlertActionStyleDefault
@@ -808,12 +808,12 @@ static void YMBMPresentSavedConfirmation(NSString *message) {
 
 // The profile ("You") screen is a server-driven browse page (FElibrary):
 // account header (avatar, name, View channel), then History, playlists and
-// liked videos. Users expect bookmarks there, right before History.
-// Native rows can't be injected into the server list reliably, so a
-// native-styled row lives inside the collection view's content, anchored
-// just above the History section, and scrolls with the page. Pinning it to
-// the top of the screen instead put it over the avatar/name (the content
-// inset did not move the server header), which is the bug this replaces.
+// liked videos. A full-width bookmarks row inside that content kept
+// overlapping the header or the History videos (no layout space can be
+// reserved in the server list), so the entry point is just a bookmark
+// icon on the right side of the account header, level with the name,
+// with a count badge. It lives in collection content coordinates and
+// scrolls with the header.
 @interface YTInnerTubeCollectionViewController (YMBookmarksBrowse)
 - (NSString *)browseID;
 @end
@@ -839,15 +839,15 @@ static UICollectionView *YMBMFindCollectionView(UIView *view) {
     return nil;
 }
 
-@interface YMBookmarksProfileRow : UIButton
-@property (nonatomic, weak) UIViewController *controller;
-@property (nonatomic, strong) UILabel *countLabel;
+@interface YMBookmarksProfileIcon : UIButton
+@property (nonatomic, strong) UILabel *badgeLabel;
 - (void)ymRefreshCount;
 @end
-@implementation YMBookmarksProfileRow
+@implementation YMBookmarksProfileIcon
 - (void)ymRefreshCount {
     NSUInteger count = [YMBookmarks count];
-    self.countLabel.text = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : @"";
+    self.badgeLabel.text = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : nil;
+    self.badgeLabel.hidden = count == 0;
     self.accessibilityLabel = count > 0
         ? [NSString stringWithFormat:@"%@, %lu", YMBMLoc(@"BOOKMARKS", @"Bookmarks"), (unsigned long)count]
         : YMBMLoc(@"BOOKMARKS", @"Bookmarks");
@@ -855,107 +855,48 @@ static UICollectionView *YMBMFindCollectionView(UIView *view) {
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 @end
 
-static const void *kYMBMProfileRowKey = &kYMBMProfileRowKey;
-static const void *kYMBMProfileAnchorSectionKey = &kYMBMProfileAnchorSectionKey;
-static const void *kYMBMProfileAnchorCountKey = &kYMBMProfileAnchorCountKey;
-static const CGFloat kYMBMProfileRowHeight = 56;
+static const void *kYMBMProfileIconKey = &kYMBMProfileIconKey;
+static const void *kYMBMProfileObserverKey = &kYMBMProfileObserverKey;
 
-// Index of the History section, or NSNotFound. The section models are
-// server renderers; the History shelf carries the FEhistory browse
-// endpoint in its payload, which shows up in the model description
-// (same detection style as Ads.x). Cached per section count because
-// descriptions are large and layout runs often.
-static NSInteger YMBMHistorySectionIndex(YTInnerTubeCollectionViewController *controller) {
-    NSArray *sectionControllers = nil;
-    NSArray *renderers = nil;
-    @try { sectionControllers = [controller valueForKey:@"sectionControllers"]; } @catch (id ex) {}
-    @try { renderers = [controller valueForKey:@"_sectionRenderers"]; } @catch (id ex) {}
-    NSArray *sections = sectionControllers.count ? sectionControllers : renderers;
-    if (!sections.count) return NSNotFound;
-    // Cache keyed by the history model object's identity, not just the
-    // section count: content can change under the same count (refresh,
-    // account switch), and a miss must never be cached — the payload may
-    // simply not have loaded yet on the first scan.
-    NSNumber *cached = objc_getAssociatedObject(controller, kYMBMProfileAnchorSectionKey);
-    NSNumber *cachedModel = objc_getAssociatedObject(controller, kYMBMProfileAnchorCountKey);
-    if (cached && cached.integerValue >= 0 && cached.integerValue < (NSInteger)sections.count &&
-        cachedModel.unsignedLongLongValue ==
-            (unsigned long long)(uintptr_t)sections[cached.integerValue])
-        return cached.integerValue;
-    for (NSArray *candidates in @[sectionControllers ?: @[], renderers ?: @[]]) {
-        for (NSUInteger i = 0; i < candidates.count; i++) {
-            id model = candidates[i];
-            @try {
-                if ([model respondsToSelector:@selector(model)]) model = [model model];
-            } @catch (id ex) {}
-            NSString *description = nil;
-            @try { description = [model description]; } @catch (id ex) {}
-            if ([description containsString:@"FEhistory"]) {
-                objc_setAssociatedObject(controller, kYMBMProfileAnchorSectionKey, @(i),
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                if (i < sections.count)
-                    objc_setAssociatedObject(controller, kYMBMProfileAnchorCountKey,
-                                             @((unsigned long long)(uintptr_t)sections[i]),
-                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                return (NSInteger)i;
-            }
-        }
-        if (candidates == sectionControllers && sectionControllers.count == renderers.count) break;
-    }
-    return NSNotFound;
-}
-
-// Top edge of a section in collection content coordinates, or -1.
-static CGFloat YMBMSectionTopY(UICollectionView *collection, NSInteger section) {
-    if (section < 0 || section >= collection.numberOfSections) return -1;
-    CGFloat top = -1;
-    @try {
-        UICollectionViewLayoutAttributes *header =
-            [collection.collectionViewLayout layoutAttributesForSupplementaryViewOfKind:UICollectionElementKindSectionHeader
-                                                                           atIndexPath:[NSIndexPath indexPathForItem:0 inSection:section]];
-        if (header && CGRectGetMinY(header.frame) > 0) top = CGRectGetMinY(header.frame);
-    } @catch (id ex) {}
-    if ([collection numberOfItemsInSection:section] > 0) {
-        @try {
-            UICollectionViewLayoutAttributes *item =
-                [collection.collectionViewLayout layoutAttributesForItemAtIndexPath:
-                    [NSIndexPath indexPathForItem:0 inSection:section]];
-            if (item && CGRectGetMinY(item.frame) > 0)
-                top = top < 0 ? CGRectGetMinY(item.frame) : MIN(top, CGRectGetMinY(item.frame));
-        } @catch (id ex) {}
-    }
-    return top;
-}
-
-// Fallback anchor: the History header label itself, if it is on screen.
-static CGFloat YMBMHistoryLabelTopY(UIView *view, UICollectionView *collection) {
+// Top edge of the "View channel" button in collection content
+// coordinates, or -1. The icon sits right above it, level with the
+// name/handle on the right side of the header.
+static CGFloat YMBMViewChannelButtonTopY(UIView *view, UICollectionView *collection) {
     static NSSet<NSString *> *titles = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        titles = [NSSet setWithObjects:@"History", @"Історія", @"История", @"Historique",
-                  @"Verlauf", @"Historial", @"Cronologia", @"Histórico", @"履歴", @"기록",
-                  @"历史记录", @"Geçmiş", @"Historia", @"História", nil];
+        titles = [NSSet setWithObjects:@"View channel", @"Переглянути канал",
+                  @"Посмотреть канал", @"Voir la chaîne", @"Kanal ansehen",
+                  @"Ver canal", @"Visualizza canale", @"Ver canal", @"チャンネルを表示",
+                  @"채널 보기", @"查看频道", @"Kanalı görüntüle", @"Zobacz kanał", nil];
     });
     NSString *text = nil;
-    if ([view isKindOfClass:UILabel.class]) text = ((UILabel *)view).text;
+    if ([view isKindOfClass:UIButton.class])
+        text = [(UIButton *)view titleForState:UIControlStateNormal];
+    if (!text.length && [view isKindOfClass:UILabel.class]) text = ((UILabel *)view).text;
     if (!text.length) text = view.accessibilityLabel;
     if (text.length &&
         [titles containsObject:[text stringByTrimmingCharactersInSet:
                                    NSCharacterSet.whitespaceAndNewlineCharacterSet]]) {
-        return CGRectGetMinY([view convertRect:view.bounds toView:collection]);
+        // The label sits inside the button; use the outermost ancestor
+        // still inside the collection cell for a stable top edge.
+        UIView *anchor = view;
+        while (anchor.superview && anchor.superview != collection &&
+               anchor.superview.bounds.size.height < 120)
+            anchor = anchor.superview;
+        return CGRectGetMinY([anchor convertRect:anchor.bounds toView:collection]);
     }
     for (UIView *sub in view.subviews) {
-        CGFloat found = YMBMHistoryLabelTopY(sub, collection);
+        CGFloat found = YMBMViewChannelButtonTopY(sub, collection);
         if (found >= 0) return found;
     }
     return -1;
 }
 
-static void YMBMPositionProfileRow(YTInnerTubeCollectionViewController *controller);
+static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller);
 
-// Keeps the row on top for hit-testing and re-anchored when sections
-// load/resize under a visible profile screen (scroll itself does not
-// trigger the controller's layout).
+// Keeps the icon on top for hit-testing when cells are added later
+// (scroll/reload) and re-anchors it when sections load/resize.
 @interface YMBMProfileObserver : NSObject
 @property (nonatomic, weak) YTInnerTubeCollectionViewController *controller;
 @property (nonatomic, weak) UICollectionView *collection;
@@ -972,7 +913,7 @@ static void YMBMPositionProfileRow(YTInnerTubeCollectionViewController *controll
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
-    if (self.controller) YMBMPositionProfileRow(self.controller);
+    if (self.controller) YMBMPositionProfileIcon(self.controller);
 }
 - (void)dealloc {
     [self.collection removeObserver:self forKeyPath:@"contentOffset"];
@@ -980,19 +921,17 @@ static void YMBMPositionProfileRow(YTInnerTubeCollectionViewController *controll
 }
 @end
 
-static const void *kYMBMProfileObserverKey = &kYMBMProfileObserverKey;
-
-static void YMBMPositionProfileRow(YTInnerTubeCollectionViewController *controller) {
+static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *controller) {
     NSString *browseID = [controller respondsToSelector:@selector(browseID)] ? [controller browseID] : nil;
-    YMBookmarksProfileRow *row = objc_getAssociatedObject(controller, kYMBMProfileRowKey);
-    if (!row) return;
+    YMBookmarksProfileIcon *icon = objc_getAssociatedObject(controller, kYMBMProfileIconKey);
+    if (!icon) return;
     if (!YMBMIsProfileBrowseID(browseID)) {
-        row.hidden = YES;
+        icon.hidden = YES;
         return;
     }
     UICollectionView *collection = YMBMFindCollectionView(controller.view);
     if (!collection) {
-        row.hidden = YES;
+        icon.hidden = YES;
         return;
     }
     YMBMProfileObserver *observer = objc_getAssociatedObject(controller, kYMBMProfileObserverKey);
@@ -1003,127 +942,89 @@ static void YMBMPositionProfileRow(YTInnerTubeCollectionViewController *controll
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     [observer ymObserveCollection:collection];
-    CGFloat anchorY = -1;
-    NSInteger historySection = YMBMHistorySectionIndex(controller);
-    if (historySection != NSNotFound)
-        anchorY = YMBMSectionTopY(collection, historySection);
-    if (anchorY < kYMBMProfileRowHeight)
-        anchorY = MAX(anchorY, YMBMHistoryLabelTopY(collection, collection));
-    // No History section (empty history): sit right after the account
-    // header section, still before playlists/liked.
-    if (anchorY < kYMBMProfileRowHeight && collection.numberOfSections > 1)
-        anchorY = YMBMSectionTopY(collection, 1);
-    if (anchorY < kYMBMProfileRowHeight) {
-        // Sections not loaded yet; viewDidAppear retries after a delay.
-        row.hidden = YES;
+    CGFloat buttonTopY = YMBMViewChannelButtonTopY(collection, collection);
+    if (buttonTopY < 56) {
+        // Header not loaded yet; viewDidAppear retries after a delay.
+        icon.hidden = YES;
         return;
     }
-    if (row.superview != collection) [collection addSubview:row];
-    CGRect frame = CGRectMake(0, anchorY - kYMBMProfileRowHeight - 8,
-                              collection.bounds.size.width, kYMBMProfileRowHeight);
-    if (!CGRectEqualToRect(row.frame, frame)) row.frame = frame;
-    row.hidden = NO;
-    row.layer.zPosition = 1000;
-    // Hit-testing follows subview order, not zPosition: cells the
-    // collection adds later (scroll/reload) would swallow taps meant
-    // for the row even though it renders on top.
-    if (collection.subviews.lastObject != row) [collection bringSubviewToFront:row];
+    if (icon.superview != collection) [collection addSubview:icon];
+    // Right side, level with the name/handle, just above View channel.
+    CGRect frame = CGRectMake(collection.bounds.size.width - 16 - 44,
+                              buttonTopY - 52, 44, 44);
+    if (!CGRectEqualToRect(icon.frame, frame)) icon.frame = frame;
+    icon.hidden = NO;
+    icon.layer.zPosition = 1000;
+    if (collection.subviews.lastObject != icon) [collection bringSubviewToFront:icon];
 }
 
 %hook YTInnerTubeCollectionViewController
 - (void)displaySections {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileRowKey)) YMBMPositionProfileRow(self);
+    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) YMBMPositionProfileIcon(self);
 }
 - (void)loadWithModel:(id)model {
     %orig;
-    if (objc_getAssociatedObject(self, kYMBMProfileRowKey)) YMBMPositionProfileRow(self);
+    if (objc_getAssociatedObject(self, kYMBMProfileIconKey)) YMBMPositionProfileIcon(self);
 }
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     NSString *browseID = [self respondsToSelector:@selector(browseID)] ? [self browseID] : nil;
-    YMBookmarksProfileRow *row = objc_getAssociatedObject(self, kYMBMProfileRowKey);
+    YMBookmarksProfileIcon *icon = objc_getAssociatedObject(self, kYMBMProfileIconKey);
     if (!YMBMIsProfileBrowseID(browseID)) {
-        [row removeFromSuperview];
+        [icon removeFromSuperview];
         return;
     }
-    if (!row) {
-        row = [YMBookmarksProfileRow buttonWithType:UIButtonTypeCustom];
-        row.controller = self;
-        // Clear, not systemBackground: the profile header sits on a
-        // gradient, and an opaque row showed as a black rectangle over it.
-        row.backgroundColor = UIColor.clearColor;
-        row.accessibilityLabel = YMBMLoc(@"BOOKMARKS", @"Bookmarks");
-        UIImageView *icon = [[UIImageView alloc] initWithImage:
-            [UIImage systemImageNamed:@"bookmark.fill"
-                    withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20
-                                                                                       weight:UIImageSymbolWeightSemibold]]];
+    if (!icon) {
+        icon = [YMBookmarksProfileIcon buttonWithType:UIButtonTypeCustom];
+        icon.backgroundColor = [UIColor.secondarySystemBackgroundColor colorWithAlphaComponent:0.85];
+        icon.layer.cornerRadius = 22;
+        icon.accessibilityLabel = YMBMLoc(@"BOOKMARKS", @"Bookmarks");
+        [icon setImage:[UIImage systemImageNamed:@"bookmark.fill"
+                               withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:19
+                                                                                                  weight:UIImageSymbolWeightSemibold]]
+              forState:UIControlStateNormal];
         icon.tintColor = UIColor.labelColor;
-        icon.translatesAutoresizingMaskIntoConstraints = NO;
-        UILabel *title = [UILabel new];
-        title.text = YMBMLoc(@"BOOKMARKS", @"Bookmarks");
-        title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
-        title.textColor = UIColor.labelColor;
-        title.translatesAutoresizingMaskIntoConstraints = NO;
-        row.countLabel = [UILabel new];
-        row.countLabel.font = [UIFont systemFontOfSize:14];
-        row.countLabel.textColor = UIColor.secondaryLabelColor;
-        row.countLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
-        chevron.tintColor = UIColor.tertiaryLabelColor;
-        chevron.translatesAutoresizingMaskIntoConstraints = NO;
-        UIView *separator = [UIView new];
-        separator.backgroundColor = UIColor.separatorColor;
-        separator.translatesAutoresizingMaskIntoConstraints = NO;
-        [row addSubview:icon];
-        [row addSubview:title];
-        [row addSubview:row.countLabel];
-        [row addSubview:chevron];
-        [row addSubview:separator];
+        icon.badgeLabel = [UILabel new];
+        icon.badgeLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+        icon.badgeLabel.textColor = UIColor.whiteColor;
+        icon.badgeLabel.backgroundColor = UIColor.systemRedColor;
+        icon.badgeLabel.textAlignment = NSTextAlignmentCenter;
+        icon.badgeLabel.layer.cornerRadius = 9;
+        icon.badgeLabel.layer.masksToBounds = YES;
+        icon.badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [icon addSubview:icon.badgeLabel];
         [NSLayoutConstraint activateConstraints:@[
-            [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
-            [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [icon.widthAnchor constraintEqualToConstant:24],
-            [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:16],
-            [title.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [row.countLabel.leadingAnchor constraintEqualToAnchor:title.trailingAnchor constant:8],
-            [row.countLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [chevron.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
-            [chevron.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-            [separator.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:56],
-            [separator.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-            [separator.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
-            [separator.heightAnchor constraintEqualToConstant:0.5],
+            [icon.badgeLabel.topAnchor constraintEqualToAnchor:icon.topAnchor constant:-2],
+            [icon.badgeLabel.trailingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:2],
+            [icon.badgeLabel.heightAnchor constraintEqualToConstant:18],
+            [icon.badgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:18],
         ]];
-        [row addTarget:self action:@selector(ymBookmarksProfileRowTapped:) forControlEvents:UIControlEventTouchUpInside];
-        // Frame-based: the row lives in collection content coordinates,
-        // anchored above the History section (YMBMPositionProfileRow).
-        row.translatesAutoresizingMaskIntoConstraints = YES;
-        row.hidden = YES;
-        [[NSNotificationCenter defaultCenter] addObserver:row selector:@selector(ymRefreshCount)
+        [icon addTarget:self action:@selector(ymBookmarksProfileIconTapped:) forControlEvents:UIControlEventTouchUpInside];
+        // Frame-based: content coordinates, anchored above View channel.
+        icon.translatesAutoresizingMaskIntoConstraints = YES;
+        icon.hidden = YES;
+        [[NSNotificationCenter defaultCenter] addObserver:icon selector:@selector(ymRefreshCount)
                                                      name:kYMBMChanged object:nil];
-        objc_setAssociatedObject(self, kYMBMProfileRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, kYMBMProfileIconKey, icon, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    [row ymRefreshCount];
-    YMBMPositionProfileRow(self);
-    // Server sections load async; re-anchor once they land.
+    [icon ymRefreshCount];
+    YMBMPositionProfileIcon(self);
     __weak YTInnerTubeCollectionViewController *weakSelf = self;
     for (NSNumber *delay in @[@0.5, @1.5]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (weakSelf) YMBMPositionProfileRow(weakSelf);
+            if (weakSelf) YMBMPositionProfileIcon(weakSelf);
         });
     }
 }
 - (void)viewDidLayoutSubviews {
     %orig;
-    // Rotation / resize / late section layout: keep the row glued above
-    // History. Cheap when nothing moved (frame equality guard inside).
-    if (objc_getAssociatedObject(self, kYMBMProfileRowKey))
-        YMBMPositionProfileRow(self);
+    if (objc_getAssociatedObject(self, kYMBMProfileIconKey))
+        YMBMPositionProfileIcon(self);
 }
 %new
-- (void)ymBookmarksProfileRowTapped:(UIButton *)sender {
+- (void)ymBookmarksProfileIconTapped:(UIButton *)sender {
     [YMBookmarks presentListFromViewController:self];
 }
 %end
