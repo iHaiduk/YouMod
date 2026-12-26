@@ -154,6 +154,7 @@ static NSURL *YMBestThumbnail(id playerData) {
 - (void)addJob:(YMQueueJob *)job;
 - (void)removeJob:(YMQueueJob *)job;
 - (void)retryJob:(YMQueueJob *)job;
+- (void)moveQueuedJob:(YMQueueJob *)job toQueuedIndex:(NSUInteger)index;
 - (void)clearFinished;
 - (void)setPaused:(BOOL)paused;
 @end
@@ -196,7 +197,7 @@ static NSURL *YMBestThumbnail(id playerData) {
             @"thumbnailURL": j.thumbnailURL.absoluteString ?: @"",
             @"destination": @(j.destination), @"isShorts": @(j.isShorts),
             @"preference": j.preference ?: @{}, @"audioKeys": j.audioKeys ?: @[],
-            @"captions": captions, @"state": @(j.state),
+            @"captions": captions, @"state": @(j.state), @"error": j.error ?: @"",
         }];
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -232,6 +233,8 @@ static NSURL *YMBestThumbnail(id playerData) {
         // A job that was running when the app died starts over; a failed one
         // stays failed so the user sees it and can retry manually.
         job.state = [entry[@"state"] integerValue] == YMQueueStateFailed ? YMQueueStateFailed : YMQueueStateQueued;
+        if (job.state == YMQueueStateFailed && [entry[@"error"] isKindOfClass:[NSString class]] && [entry[@"error"] length])
+            job.error = entry[@"error"];
         [self.jobs addObject:job];
     }
     if (self.jobs.count == 0) return;
@@ -290,6 +293,25 @@ static NSURL *YMBestThumbnail(id playerData) {
     if (job.state != YMQueueStateFailed && job.state != YMQueueStateCancelled) return;
     job.state = YMQueueStateQueued; job.error = nil; job.progress = 0; job.autoRetries = 0;
     [self changed]; [self pump];
+}
+
+// Reorder only within the slots queued jobs already occupy: the running
+// job and finished/failed rows keep their places. The array order is the
+// persisted order, so the new priority survives a restart.
+- (void)moveQueuedJob:(YMQueueJob *)job toQueuedIndex:(NSUInteger)index {
+    if (job.state != YMQueueStateQueued) return;
+    NSMutableArray<YMQueueJob *> *queued = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *slots = [NSMutableArray array];
+    [self.jobs enumerateObjectsUsingBlock:^(YMQueueJob *j, NSUInteger i, BOOL *stop) {
+        if (j.state == YMQueueStateQueued) { [queued addObject:j]; [slots addObject:@(i)]; }
+    }];
+    if (![queued containsObject:job]) return;
+    [queued removeObject:job];
+    [queued insertObject:job atIndex:MIN(index, queued.count)];
+    [slots enumerateObjectsUsingBlock:^(NSNumber *slot, NSUInteger i, BOOL *stop) {
+        self.jobs[slot.unsignedIntegerValue] = queued[i];
+    }];
+    [self changed];
 }
 
 - (void)clearFinished {
@@ -586,7 +608,7 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
         default:
             status = [NSString stringWithFormat:@"%@: %@", YMQLoc(@"QUEUE_FAILED", @"Failed"), j.error ?: @""];
             color = UIColor.systemRedColor;
-            icon = @"arrow.clockwise.circle"; iconColor = UIColor.systemRedColor;
+            icon = @"exclamationmark.circle.fill"; iconColor = UIColor.systemRedColor;
             break;
     }
     self.statusLabel.text = status;
@@ -638,7 +660,7 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     if (!anyDone) clear.attributes = UIMenuElementAttributesDisabled;
     UIBarButtonItem *more = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:@[pause, clear]]];
     UIBarButtonItem *add = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addTapped)];
-    self.navigationItem.rightBarButtonItems = @[more, add];
+    self.navigationItem.rightBarButtonItems = @[more, add, self.editButtonItem];
     UILabel *footer = [UILabel new];
     footer.text = YMDownloadStorageSummary();
     footer.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
@@ -698,8 +720,78 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     [tv deselectRowAtIndexPath:ip animated:YES];
     YMQueueJob *job = [YMDownloadQueueManager shared].jobs[ip.row];
     if (job.state != YMQueueStateFailed && job.state != YMQueueStateCancelled) return;
-    if (job.error.length) UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n\n%@", job.error, [YMPlayerResolver recentLog]];   // full text, the row truncates it
-    [[YMDownloadQueueManager shared] retryJob:job];
+    YMDownloadQueuePresentFailure(job.videoID, self);
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
+    YMQueueJob *job = m.jobs[ip.row];
+    if (job.state == YMQueueStateFailed || job.state == YMQueueStateCancelled) {
+        UIContextualAction *retry = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+                                                                            title:YMQLoc(@"QUEUE_RETRY", @"Retry")
+                                                                          handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+            [m retryJob:job]; done(YES);
+        }];
+        retry.backgroundColor = UIColor.systemGreenColor;
+        retry.image = [UIImage systemImageNamed:@"arrow.clockwise"];
+        return [UISwipeActionsConfiguration configurationWithActions:@[retry]];
+    }
+    if (job.state == YMQueueStateQueued) {
+        BOOL isNext = YES;
+        for (YMQueueJob *j in m.jobs) if (j.state == YMQueueStateQueued) { isNext = j == job; break; }
+        if (isNext) return nil;
+        UIContextualAction *next = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+                                                                           title:YMQLoc(@"QUEUE_NEXT", @"Next")
+                                                                         handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+            [m moveQueuedJob:job toQueuedIndex:0]; done(YES);
+        }];
+        next.backgroundColor = UIColor.systemBlueColor;
+        next.image = [UIImage systemImageNamed:@"arrow.up.circle"];
+        return [UISwipeActionsConfiguration configurationWithActions:@[next]];
+    }
+    return nil;
+}
+
+#pragma mark - Drag to reorder (queued jobs only; the running job stays put)
+
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip {
+    return [YMDownloadQueueManager shared].jobs[ip.row].state == YMQueueStateQueued;
+}
+
+- (BOOL)tableView:(UITableView *)tv canMoveRowAtIndexPath:(NSIndexPath *)ip {
+    return [YMDownloadQueueManager shared].jobs[ip.row].state == YMQueueStateQueued;
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tv editingStyleForRowAtIndexPath:(NSIndexPath *)ip {
+    return UITableViewCellEditingStyleNone;
+}
+
+- (BOOL)tableView:(UITableView *)tv shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)ip { return NO; }
+
+- (NSIndexPath *)tableView:(UITableView *)tv targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)source
+        toProposedIndexPath:(NSIndexPath *)proposed {
+    NSInteger first = -1, last = -1;
+    NSArray<YMQueueJob *> *jobs = [YMDownloadQueueManager shared].jobs;
+    for (NSInteger i = 0; i < (NSInteger)jobs.count; i++)
+        if (jobs[i].state == YMQueueStateQueued) { if (first < 0) first = i; last = i; }
+    if (first < 0) return source;
+    NSInteger row = MIN(MAX(proposed.row, first), last);
+    return [NSIndexPath indexPathForRow:row inSection:0];
+}
+
+- (void)tableView:(UITableView *)tv moveRowAtIndexPath:(NSIndexPath *)source toIndexPath:(NSIndexPath *)destination {
+    YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
+    YMQueueJob *job = m.jobs[source.row];
+    // Destination row -> nearest queued slot -> queued index.
+    NSUInteger queuedIndex = 0, bestDistance = NSUIntegerMax;
+    NSUInteger seen = 0;
+    [m.jobs enumerateObjectsUsingBlock:^(YMQueueJob *j, NSUInteger i, BOOL *stop) {
+        if (j.state != YMQueueStateQueued) return;
+        NSUInteger distance = i > (NSUInteger)destination.row ? i - destination.row : destination.row - i;
+        if (distance < bestDistance) { bestDistance = distance; queuedIndex = seen; }
+        seen++;
+    }];
+    [m moveQueuedJob:job toQueuedIndex:queuedIndex];
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
@@ -724,7 +816,10 @@ void YMDownloadQueuePresent(UIViewController *presenter) {
 
 NSArray<NSDictionary *> *YMDownloadQueueSnapshot(void) {
     NSMutableArray<NSDictionary *> *snapshot = [NSMutableArray array];
+    BOOL nextSeen = NO;
     for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs) {
+        BOOL isNext = j.state == YMQueueStateQueued && !nextSeen;
+        if (isNext) nextSeen = YES;
         [snapshot addObject:@{
             @"videoID": j.videoID ?: @"",
             @"title": j.title.length ? j.title : (j.videoID ?: @""),
@@ -734,6 +829,7 @@ NSArray<NSDictionary *> *YMDownloadQueueSnapshot(void) {
             @"progress": @(j.progress),
             @"stage": j.stage ?: @"",
             @"error": j.error ?: @"",
+            @"isNext": @(isNext),
         }];
     }
     return snapshot;
@@ -751,4 +847,36 @@ void YMDownloadQueueCancel(NSString *videoID) {
 void YMDownloadQueueRetry(NSString *videoID) {
     for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs)
         if ([j.videoID isEqualToString:videoID]) { [[YMDownloadQueueManager shared] retryJob:j]; return; }
+}
+
+void YMDownloadQueueMoveNext(NSString *videoID) {
+    for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs)
+        if ([j.videoID isEqualToString:videoID]) { [[YMDownloadQueueManager shared] moveQueuedJob:j toQueuedIndex:0]; return; }
+}
+
+// One behaviour everywhere (queue screen, library section): tapping a
+// failed job shows why it failed; retrying is an explicit button, not a
+// side effect of the tap.
+void YMDownloadQueuePresentFailure(NSString *videoID, UIViewController *presenter) {
+    YMQueueJob *job = nil;
+    for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs)
+        if ([j.videoID isEqualToString:videoID]) { job = j; break; }
+    if (!job || (job.state != YMQueueStateFailed && job.state != YMQueueStateCancelled)) return;
+    BOOL cancelled = job.state == YMQueueStateCancelled;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:YMQLoc(cancelled ? @"QUEUE_CANCELLED" : @"QUEUE_FAILED", cancelled ? @"Cancelled" : @"Failed")
+                         message:job.error.length ? job.error : YMQLoc(@"QUEUE_ERROR_UNKNOWN", @"Unknown error")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:YMQLoc(@"QUEUE_RETRY", @"Retry")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { [[YMDownloadQueueManager shared] retryJob:job]; }]];
+    if (job.error.length) {
+        [alert addAction:[UIAlertAction actionWithTitle:YMQLoc(@"QUEUE_COPY_LOG", @"Copy log")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n\n%@", job.error, [YMPlayerResolver recentLog]];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:YMQLoc(@"CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [presenter presentViewController:alert animated:YES completion:nil];
 }

@@ -2639,7 +2639,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
     if (videoID.length == 0) return;
     for (NSDictionary *job in YMDownloadQueueSnapshot()) {
         if (![job[@"videoID"] isEqualToString:videoID]) continue;
-        if ([job[@"state"] integerValue] == 3) YMDownloadQueueRetry(videoID);
+        if ([job[@"state"] integerValue] == 3) YMDownloadQueuePresentFailure(videoID, self);
         else YMDownloadQueueCancel(videoID);
         return;
     }
@@ -2659,6 +2659,10 @@ static UIView *YMFindView(UIView *root, Class cls) {
     NSString *text = [NSString stringWithFormat:@"%@ (%.0f%%)", stage, progress * 100];
     NSString *remaining = YMDownloadRemainingString();
     return remaining.length ? [NSString stringWithFormat:@"%@ · %@", text, remaining] : text;
+}
+
+- (void)downloadRowNextTapped:(UIButton *)sender {
+    if (sender.accessibilityIdentifier.length) YMDownloadQueueMoveNext(sender.accessibilityIdentifier);
 }
 
 - (UIView *)downloadRowViewForJob:(NSDictionary *)job paused:(BOOL)paused {
@@ -2702,10 +2706,17 @@ static UIView *YMFindView(UIView *root, Class cls) {
     button.accessibilityIdentifier = videoID;
     [button addTarget:self action:@selector(downloadRowButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     [button setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIButton *nextButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    nextButton.tintColor = [UIColor secondaryLabelColor];
+    nextButton.accessibilityIdentifier = videoID;
+    [nextButton setImage:[UIImage systemImageNamed:@"arrow.up.circle"] forState:UIControlStateNormal];
+    nextButton.accessibilityLabel = [YMLibraryHelpers localizedText:@"QUEUE_NEXT" fallback:@"Next"];
+    [nextButton addTarget:self action:@selector(downloadRowNextTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [nextButton setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, status, bar]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 4;
-    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[thumb, text, button]];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[thumb, text, nextButton, button]];
     row.alignment = UIStackViewAlignmentCenter;
     row.spacing = 12;
     row.layoutMarginsRelativeArrangement = YES;
@@ -2715,8 +2726,10 @@ static UIView *YMFindView(UIView *root, Class cls) {
         [thumb.heightAnchor constraintEqualToConstant:54],
         [button.widthAnchor constraintEqualToConstant:32],
         [button.heightAnchor constraintEqualToConstant:32],
+        [nextButton.widthAnchor constraintEqualToConstant:32],
+        [nextButton.heightAnchor constraintEqualToConstant:32],
     ]];
-    self.downloadRowViews[videoID] = @{@"thumb": thumb, @"status": status, @"bar": bar, @"button": button};
+    self.downloadRowViews[videoID] = @{@"thumb": thumb, @"status": status, @"bar": bar, @"button": button, @"nextButton": nextButton};
     [self updateDownloadRow:job paused:paused];
     return row;
 }
@@ -2736,6 +2749,8 @@ static UIView *YMFindView(UIView *root, Class cls) {
             forState:UIControlStateNormal];
     button.accessibilityLabel = [YMLibraryHelpers localizedText:state == 3 ? @"LIBRARY_DOWNLOAD_RETRY" : @"CANCEL"
                                                        fallback:state == 3 ? @"Retry" : @"Cancel"];
+    // Priority bump only for waiting jobs that are not already next.
+    ((UIButton *)row[@"nextButton"]).hidden = !(state == 0 && ![job[@"isNext"] boolValue]);
 }
 
 - (void)updateDownloadsPanel {

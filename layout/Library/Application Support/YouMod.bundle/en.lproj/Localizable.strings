@@ -140,6 +140,10 @@
 "QUEUE_TAP_RETRY" = "tap to retry";
 "LIBRARY_DOWNLOADING_SECTION" = "Downloading";
 "LIBRARY_DOWNLOAD_RETRY" = "Retry";
+"QUEUE_NEXT" = "Next";
+"QUEUE_RETRY" = "Retry";
+"QUEUE_COPY_LOG" = "Copy log";
+"QUEUE_ERROR_UNKNOWN" = "Unknown error";
 "PLAY_QUEUE_PLAYING_NEXT" = "Playing next";
 "PLAY_QUEUE_ADDED" = "Added to queue";
 "PLAY_QUEUE_REMOVE" = "Remove";

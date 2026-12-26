@@ -1007,6 +1007,10 @@ extern void YMDownloadQueueCancel(NSString *videoID);
 extern void YMDownloadQueueRetry(NSString *videoID);
 // "Downloads: X · Free: Y" for the library, queue screen and settings.
 extern NSString *YMDownloadStorageSummary(void);
+// Move a queued job to the front of the waiting line (running job untouched).
+extern void YMDownloadQueueMoveNext(NSString *videoID);
+// Failed/cancelled job: shows the error with explicit Retry / Copy log actions.
+extern void YMDownloadQueuePresentFailure(NSString *videoID, UIViewController *presenter);
 extern NSUInteger YMPlayQueueCount(void);
 extern void YMPlayQueuePresent(UIViewController *presenter);
 
