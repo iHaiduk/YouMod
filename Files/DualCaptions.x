@@ -17,40 +17,37 @@
 @end
 
 static NSArray<NSLayoutConstraint *> *YMDualConstraints;
+static BOOL YMDualDragging;
 
 @interface YMDualCaptionLabel : UILabel
 @end
 @implementation YMDualCaptionLabel
-- (UIPanGestureRecognizer *)ymPan {
-    for (UIGestureRecognizer *g in self.gestureRecognizers)
-        if ([g isKindOfClass:[UIPanGestureRecognizer class]]) return (UIPanGestureRecognizer *)g;
-    return nil;
-}
+// One recognizer grabs and drags. The old design enabled a separate pan
+// recognizer from the long-press Began handler, but a recognizer enabled
+// mid-touch never joins that touch sequence, so the row scaled up and
+// then never moved. The tick also rebuilt the preset constraints while
+// dragging (they were nilled), snapping the row back.
 - (void)ymDualHold:(UILongPressGestureRecognizer *)hold {
-    if (hold.state == UIGestureRecognizerStateBegan) {
-        [self ymPan].enabled = YES;
-        self.transform = CGAffineTransformMakeScale(1.06, 1.06);
-        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-    } else if (hold.state == UIGestureRecognizerStateEnded ||
-               hold.state == UIGestureRecognizerStateCancelled) {
-        if ([self ymPan].state != UIGestureRecognizerStateChanged) {
-            [self ymPan].enabled = NO;
-            self.transform = CGAffineTransformIdentity;
-        }
-    }
-}
-- (void)ymDualPan:(UIPanGestureRecognizer *)pan {
     UIView *playerView = self.superview;
-    if (!playerView) return;
-    if (pan.state == UIGestureRecognizerStateBegan) {
+    static CGPoint grabOffset;
+    static BOOL moved;
+    if (hold.state == UIGestureRecognizerStateBegan) {
+        if (!playerView) return;
+        YMDualDragging = YES;
+        moved = NO;
+        CGPoint touch = [hold locationInView:playerView];
+        grabOffset = CGPointMake(self.center.x - touch.x, self.center.y - touch.y);
         // Free the row from its preset/manual constraints while dragging;
         // the tick rebuilds them from the saved fractions on release.
         [NSLayoutConstraint deactivateConstraints:YMDualConstraints ?: @[]];
         YMDualConstraints = nil;
-    } else if (pan.state == UIGestureRecognizerStateChanged) {
-        CGPoint delta = [pan translationInView:playerView];
-        [pan setTranslation:CGPointZero inView:playerView];
-        CGPoint center = CGPointMake(self.center.x + delta.x, self.center.y + delta.y);
+        self.transform = CGAffineTransformMakeScale(1.06, 1.06);
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    } else if (hold.state == UIGestureRecognizerStateChanged) {
+        if (!playerView || !YMDualDragging) return;
+        moved = YES;
+        CGPoint touch = [hold locationInView:playerView];
+        CGPoint center = CGPointMake(touch.x + grabOffset.x, touch.y + grabOffset.y);
         UIEdgeInsets safe = playerView.safeAreaInsets;
         CGFloat halfW = self.bounds.size.width / 2, halfH = self.bounds.size.height / 2;
         center.x = MIN(MAX(center.x, safe.left + halfW + 4),
@@ -58,13 +55,19 @@ static NSArray<NSLayoutConstraint *> *YMDualConstraints;
         center.y = MIN(MAX(center.y, safe.top + halfH + 4),
                        playerView.bounds.size.height - safe.bottom - halfH - 4);
         self.center = center;
-    } else if (pan.state == UIGestureRecognizerStateEnded ||
-               pan.state == UIGestureRecognizerStateCancelled) {
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        [defaults setFloat:self.center.x / MAX(playerView.bounds.size.width, 1) forKey:DualCaptionManualX];
-        [defaults setFloat:self.center.y / MAX(playerView.bounds.size.height, 1) forKey:DualCaptionManualY];
-        pan.enabled = NO;
+    } else if (hold.state == UIGestureRecognizerStateEnded ||
+               hold.state == UIGestureRecognizerStateCancelled) {
+        // Cleanup first: the label may have left the hierarchy mid-drag,
+        // and a stuck YMDualDragging would freeze the row forever.
         self.transform = CGAffineTransformIdentity;
+        BOOL wasDragging = YMDualDragging;
+        YMDualDragging = NO;   // tick rebuilds constraints now
+        if (!wasDragging || !moved || !playerView) return;
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        CGFloat fx = self.center.x / MAX(playerView.bounds.size.width, 1);
+        CGFloat fy = self.center.y / MAX(playerView.bounds.size.height, 1);
+        [defaults setFloat:MIN(MAX(fx, 0), 1) forKey:DualCaptionManualX];
+        [defaults setFloat:MIN(MAX(fy, 0), 1) forKey:DualCaptionManualY];
     }
 }
 - (void)drawTextInRect:(CGRect)rect {
@@ -272,13 +275,11 @@ static void YMDualEnsureLabel(UIView *playerView) {
         UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
             initWithTarget:YMDualLabel action:@selector(ymDualHold:)];
         hold.minimumPressDuration = 0.6;
-        hold.cancelsTouchesInView = NO;
+        hold.allowableMovement = 30;
+        // Once the row is grabbed, the player's own gestures must not
+        // also take the finger (seek/controls while dragging).
+        hold.cancelsTouchesInView = YES;
         [YMDualLabel addGestureRecognizer:hold];
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
-            initWithTarget:YMDualLabel action:@selector(ymDualPan:)];
-        pan.enabled = NO;   // only after the long-press grabs the row
-        pan.cancelsTouchesInView = NO;
-        [YMDualLabel addGestureRecognizer:pan];
         YMDualLabel.translatesAutoresizingMaskIntoConstraints = NO;
         YMDualLabel.hidden = YES;
     }
@@ -296,10 +297,14 @@ static void YMDualEnsureLabel(UIView *playerView) {
     static __weak UIView *lastPlayerView = nil;
     static CGSize lastBounds = {0, 0};
     static CGFloat lastManualX = -1, lastManualY = -1;
+    static BOOL lastManual = NO;
     BOOL boundsChanged = !CGSizeEqualToSize(lastBounds, playerView.bounds.size);
-    if (!YMDualConstraints || position != lastPosition || lastPlayerView != playerView ||
-        (manual && (boundsChanged || manualX != lastManualX || manualY != lastManualY))) {
+    if (!YMDualDragging &&
+        (!YMDualConstraints || position != lastPosition || lastPlayerView != playerView ||
+        manual != lastManual ||
+        (manual && (boundsChanged || manualX != lastManualX || manualY != lastManualY)))) {
         lastPosition = position;
+        lastManual = manual;
         lastPlayerView = playerView;
         lastBounds = playerView.bounds.size;
         lastManualX = manualX; lastManualY = manualY;
@@ -312,14 +317,21 @@ static void YMDualEnsureLabel(UIView *playerView) {
         if (manual) {
             // Dragged position, stored as fractions so it survives
             // rotation and the next video.
-            [constraints addObject:[NSLayoutConstraint constraintWithItem:YMDualLabel
+            // Center below required priority: a wider/taller next cue at
+            // the edge must yield to the safe-area inequalities, not break
+            // an arbitrary required constraint.
+            NSLayoutConstraint *centerX = [NSLayoutConstraint constraintWithItem:YMDualLabel
                 attribute:NSLayoutAttributeCenterX relatedBy:NSLayoutRelationEqual
                 toItem:playerView attribute:NSLayoutAttributeLeading multiplier:1
-                constant:manualX * playerView.bounds.size.width]];
-            [constraints addObject:[NSLayoutConstraint constraintWithItem:YMDualLabel
+                constant:manualX * playerView.bounds.size.width];
+            centerX.priority = UILayoutPriorityDefaultHigh;
+            NSLayoutConstraint *centerY = [NSLayoutConstraint constraintWithItem:YMDualLabel
                 attribute:NSLayoutAttributeCenterY relatedBy:NSLayoutRelationEqual
                 toItem:playerView attribute:NSLayoutAttributeTop multiplier:1
-                constant:manualY * playerView.bounds.size.height]];
+                constant:manualY * playerView.bounds.size.height];
+            centerY.priority = UILayoutPriorityDefaultHigh;
+            [constraints addObject:centerX];
+            [constraints addObject:centerY];
             [constraints addObject:[YMDualLabel.topAnchor
                 constraintGreaterThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.topAnchor constant:4]];
             [constraints addObject:[YMDualLabel.bottomAnchor
@@ -663,6 +675,7 @@ void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceVie
 }
 
 static void YMDualTick(YTPlayerViewController *player) {
+    if (YMDualDragging) return;   // cue gap must not hide the row mid-drag
     if (!IS_ENABLED(DualCaptions) || YMDualSuspended || !YMDualTargetLanguage()) {
         if (YMDualLabel && !YMDualLabel.hidden) YMDualHide();
         return;
