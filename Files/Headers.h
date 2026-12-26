@@ -656,6 +656,15 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 @property (nonatomic, strong) YTQTMButton *deletePlaylistButton;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) YMLibraryRefreshControl *refreshControl;
+@property (nonatomic, strong) UIView *downloadsPanel;
+@property (nonatomic, strong) UIStackView *downloadsStack;
+@property (nonatomic, strong) UILabel *downloadsHeaderLabel;
+@property (nonatomic, strong) UIButton *downloadsPauseButton;
+@property (nonatomic, strong) NSLayoutConstraint *downloadsPanelHeightConstraint;
+@property (nonatomic, copy) NSString *downloadsSignature;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *downloadRowViews;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *downloadPrevStates;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *downloadThumbCache;
 @property (nonatomic, strong) NSMutableArray<YMLibraryRow *> *allRows; // unfiltered backing store
 @property (nonatomic, strong) NSMutableArray<YMLibraryRow *> *rows;    // currently displayed (search-filtered)
 @property (nonatomic, weak) id hostParentResponder;
@@ -954,6 +963,15 @@ extern void YMDownloadQueueAdd(NSString *videoID, NSString *title, NSString *cha
 extern NSDictionary *YMDownloadQueuePreference(YMFormat *video, YMFormat *audio, BOOL audioOnly);
 extern NSUInteger YMDownloadQueueCount(void);
 extern void YMDownloadQueuePresent(UIViewController *presenter);
+// Snapshot for the library's active-downloads section. Each entry:
+// videoID, title, channel, thumbnailURL, state (0 queued, 1 running,
+// 2 done, 3 failed, 4 cancelled), progress (0-1), stage, error.
+extern NSString * const YMDownloadQueueChangedNotification;
+extern NSArray<NSDictionary *> *YMDownloadQueueSnapshot(void);
+extern BOOL YMDownloadQueuePaused(void);
+extern void YMDownloadQueueSetPaused(BOOL paused);
+extern void YMDownloadQueueCancel(NSString *videoID);
+extern void YMDownloadQueueRetry(NSString *videoID);
 extern NSUInteger YMPlayQueueCount(void);
 extern void YMPlayQueuePresent(UIViewController *presenter);
 

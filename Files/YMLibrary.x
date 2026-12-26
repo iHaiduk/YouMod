@@ -720,6 +720,10 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
     self.selectedType = ([types containsObject:savedType] && ![savedType isEqualToString:kYMLibraryTypePrivate]) ? savedType : kYMLibraryTypeAll;
     self.selectedSort = [sorts containsObject:savedSort] ? savedSort : @"Newest";
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(libraryDidEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadQueueChanged) name:YMDownloadQueueChangedNotification object:nil];
+    self.downloadRowViews = [NSMutableDictionary dictionary];
+    self.downloadPrevStates = [NSMutableDictionary dictionary];
+    self.downloadThumbCache = [NSMutableDictionary dictionary];
 
     // Keep the large header clear; the type selector below gets its own rounded glass pill.
     UIView *topBar = [UIView new];
@@ -945,6 +949,53 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
     _collectionView.automaticallyAdjustsScrollIndicatorInsets = NO;
     _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     [_collectionView registerClass:[YMLibraryVideoCell class] forCellWithReuseIdentifier:@"video"];
+
+    // Active downloads section: pinned above the file grid, height 0 when the
+    // queue has nothing queued/running/failed, so the screen is unchanged then.
+    _downloadsPanel = [UIView new];
+    _downloadsPanel.backgroundColor = [YMLibraryStyle youTubeBackgroundColor];
+    _downloadsPanel.clipsToBounds = YES;
+    _downloadsPanel.translatesAutoresizingMaskIntoConstraints = NO;
+    _downloadsHeaderLabel = [UILabel new];
+    _downloadsHeaderLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    _downloadsHeaderLabel.textColor = [UIColor labelColor];
+    _downloadsHeaderLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_downloadsPanel addSubview:_downloadsHeaderLabel];
+    _downloadsPauseButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _downloadsPauseButton.tintColor = [UIColor labelColor];
+    _downloadsPauseButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_downloadsPauseButton addTarget:self action:@selector(downloadsPauseTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_downloadsPanel addSubview:_downloadsPauseButton];
+    UIScrollView *downloadsScroll = [UIScrollView new];
+    downloadsScroll.showsVerticalScrollIndicator = NO;
+    downloadsScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [_downloadsPanel addSubview:downloadsScroll];
+    _downloadsStack = [[UIStackView alloc] initWithFrame:CGRectZero];
+    _downloadsStack.axis = UILayoutConstraintAxisVertical;
+    _downloadsStack.spacing = 0;
+    _downloadsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [downloadsScroll addSubview:_downloadsStack];
+    _downloadsPanelHeightConstraint = [_downloadsPanel.heightAnchor constraintEqualToConstant:0];
+    [NSLayoutConstraint activateConstraints:@[
+        [_downloadsHeaderLabel.topAnchor constraintEqualToAnchor:_downloadsPanel.topAnchor constant:10],
+        [_downloadsHeaderLabel.leadingAnchor constraintEqualToAnchor:_downloadsPanel.leadingAnchor constant:14],
+        [_downloadsPauseButton.centerYAnchor constraintEqualToAnchor:_downloadsHeaderLabel.centerYAnchor],
+        [_downloadsPauseButton.trailingAnchor constraintEqualToAnchor:_downloadsPanel.trailingAnchor constant:-14],
+        [_downloadsPauseButton.widthAnchor constraintEqualToConstant:32],
+        [_downloadsPauseButton.heightAnchor constraintEqualToConstant:32],
+        [downloadsScroll.topAnchor constraintEqualToAnchor:_downloadsHeaderLabel.bottomAnchor constant:4],
+        [downloadsScroll.leadingAnchor constraintEqualToAnchor:_downloadsPanel.leadingAnchor],
+        [downloadsScroll.trailingAnchor constraintEqualToAnchor:_downloadsPanel.trailingAnchor],
+        [downloadsScroll.bottomAnchor constraintEqualToAnchor:_downloadsPanel.bottomAnchor],
+        [_downloadsStack.topAnchor constraintEqualToAnchor:downloadsScroll.contentLayoutGuide.topAnchor],
+        [_downloadsStack.bottomAnchor constraintEqualToAnchor:downloadsScroll.contentLayoutGuide.bottomAnchor],
+        [_downloadsStack.leadingAnchor constraintEqualToAnchor:downloadsScroll.contentLayoutGuide.leadingAnchor],
+        [_downloadsStack.trailingAnchor constraintEqualToAnchor:downloadsScroll.contentLayoutGuide.trailingAnchor],
+        [_downloadsStack.widthAnchor constraintEqualToAnchor:downloadsScroll.frameLayoutGuide.widthAnchor],
+        _downloadsPanelHeightConstraint,
+    ]];
+    [self.view addSubview:_downloadsPanel];
+
     [self.view addSubview:_collectionView];
 
     _refreshControl = [YMLibraryRefreshControl new];
@@ -1039,7 +1090,10 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
         [_deletePlaylistButton.widthAnchor constraintEqualToConstant:28],
         [_deletePlaylistButton.heightAnchor constraintEqualToConstant:28],
 
-        [_collectionView.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+        [_downloadsPanel.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+        [_downloadsPanel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_downloadsPanel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_collectionView.topAnchor constraintEqualToAnchor:_downloadsPanel.bottomAnchor],
         [_collectionView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [_collectionView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_collectionView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
@@ -1077,6 +1131,7 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
 
     [self updateSearchBarTheme];
     [self reload];
+    [self updateDownloadsPanel];
 }
 
 - (NSString *)displayTitleForType:(NSString *)type {
@@ -1359,7 +1414,7 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
 }
 
 - (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 // Same treatment as the YouMod settings pages: the bar itself blends into the
@@ -1432,6 +1487,195 @@ static UIView *YMFindView(UIView *root, Class cls) {
     UIEdgeInsets indicator = self.collectionView.verticalScrollIndicatorInsets;
     indicator.bottom = overlap;
     self.collectionView.verticalScrollIndicatorInsets = indicator;
+}
+
+
+#pragma mark - Active downloads section
+
+- (NSArray<NSDictionary *> *)activeDownloadJobs {
+    NSMutableArray<NSDictionary *> *active = [NSMutableArray array];
+    for (NSDictionary *job in YMDownloadQueueSnapshot()) {
+        NSInteger state = [job[@"state"] integerValue];
+        if (state == 0 || state == 1 || state == 3) [active addObject:job]; // queued, running, failed
+    }
+    return active;
+}
+
+- (void)downloadQueueChanged {
+    // The queue posts on every progress tick; updateDownloadsPanel rebuilds
+    // rows only when the job set/state changed and otherwise touches just
+    // the progress bars and status labels of visible rows.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self updateDownloadsPanel]; });
+}
+
+- (void)downloadsPauseTapped {
+    YMDownloadQueueSetPaused(!YMDownloadQueuePaused());
+}
+
+- (void)downloadRowButtonTapped:(UIButton *)sender {
+    NSString *videoID = sender.accessibilityIdentifier;
+    if (videoID.length == 0) return;
+    for (NSDictionary *job in YMDownloadQueueSnapshot()) {
+        if (![job[@"videoID"] isEqualToString:videoID]) continue;
+        if ([job[@"state"] integerValue] == 3) YMDownloadQueueRetry(videoID);
+        else YMDownloadQueueCancel(videoID);
+        return;
+    }
+}
+
+- (NSString *)downloadStatusTextForJob:(NSDictionary *)job paused:(BOOL)paused {
+    NSInteger state = [job[@"state"] integerValue];
+    if (state == 0) return [YMLibraryHelpers localizedText:paused ? @"QUEUE_PAUSED" : @"QUEUE_WAITING" fallback:paused ? @"Paused" : @"Waiting"];
+    if (state == 3) {
+        NSString *failed = [YMLibraryHelpers localizedText:@"QUEUE_FAILED" fallback:@"Failed"];
+        NSString *error = job[@"error"];
+        return error.length ? [NSString stringWithFormat:@"%@: %@", failed, error] : failed;
+    }
+    NSString *stage = [job[@"stage"] length] ? job[@"stage"] : [YMLibraryHelpers localizedText:@"QUEUE_DOWNLOADING" fallback:@"Downloading"];
+    float progress = [job[@"progress"] floatValue];
+    if (progress <= 0) return stage;
+    NSString *text = [NSString stringWithFormat:@"%@ (%.0f%%)", stage, progress * 100];
+    NSString *remaining = YMDownloadRemainingString();
+    return remaining.length ? [NSString stringWithFormat:@"%@ · %@", text, remaining] : text;
+}
+
+- (UIView *)downloadRowViewForJob:(NSDictionary *)job paused:(BOOL)paused {
+    NSString *videoID = job[@"videoID"];
+    UIImageView *thumb = [UIImageView new];
+    thumb.contentMode = UIViewContentModeScaleAspectFill;
+    thumb.clipsToBounds = YES;
+    thumb.layer.cornerRadius = 6;
+    thumb.backgroundColor = [UIColor tertiarySystemFillColor];
+    thumb.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImage *cached = self.downloadThumbCache[videoID];
+    if (cached) thumb.image = cached;
+    else {
+        NSString *urlString = [job[@"thumbnailURL"] length] ? job[@"thumbnailURL"]
+            : [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/mqdefault.jpg", videoID];
+        NSURL *url = [NSURL URLWithString:urlString];
+        if (url) {
+            __weak typeof(self) weakSelf = self;
+            [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+                UIImage *image = data ? [UIImage imageWithData:data] : nil;
+                if (!image) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    weakSelf.downloadThumbCache[videoID] = image;
+                    NSDictionary *row = weakSelf.downloadRowViews[videoID];
+                    [(UIImageView *)row[@"thumb"] setImage:image];
+                });
+            }] resume];
+        }
+    }
+    UILabel *title = [UILabel new];
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    title.textColor = [UIColor labelColor];
+    title.numberOfLines = 2;
+    title.text = job[@"title"];
+    UILabel *status = [UILabel new];
+    status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    status.numberOfLines = 2;
+    UIProgressView *bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tintColor = [UIColor secondaryLabelColor];
+    button.accessibilityIdentifier = videoID;
+    [button addTarget:self action:@selector(downloadRowButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [button setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, status, bar]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 4;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[thumb, text, button]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12;
+    row.layoutMarginsRelativeArrangement = YES;
+    row.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(8, 14, 8, 14);
+    [NSLayoutConstraint activateConstraints:@[
+        [thumb.widthAnchor constraintEqualToConstant:96],
+        [thumb.heightAnchor constraintEqualToConstant:54],
+        [button.widthAnchor constraintEqualToConstant:32],
+        [button.heightAnchor constraintEqualToConstant:32],
+    ]];
+    self.downloadRowViews[videoID] = @{@"thumb": thumb, @"status": status, @"bar": bar, @"button": button};
+    [self updateDownloadRow:job paused:paused];
+    return row;
+}
+
+- (void)updateDownloadRow:(NSDictionary *)job paused:(BOOL)paused {
+    NSDictionary *row = self.downloadRowViews[job[@"videoID"]];
+    if (!row) return;
+    NSInteger state = [job[@"state"] integerValue];
+    UILabel *status = row[@"status"];
+    status.text = [self downloadStatusTextForJob:job paused:paused];
+    status.textColor = state == 3 ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+    UIProgressView *bar = row[@"bar"];
+    bar.hidden = state != 1;
+    bar.progress = [job[@"progress"] floatValue];
+    UIButton *button = row[@"button"];
+    [button setImage:[UIImage systemImageNamed:state == 3 ? @"arrow.clockwise.circle" : @"xmark.circle"]
+            forState:UIControlStateNormal];
+    button.accessibilityLabel = [YMLibraryHelpers localizedText:state == 3 ? @"LIBRARY_DOWNLOAD_RETRY" : @"CANCEL"
+                                                       fallback:state == 3 ? @"Retry" : @"Cancel"];
+}
+
+- (void)updateDownloadsPanel {
+    if (!self.downloadsPanel) return;
+    NSArray<NSDictionary *> *active = [self activeDownloadJobs];
+    BOOL paused = YMDownloadQueuePaused();
+
+    // A job that was queued/running and is now done or gone means a new file
+    // landed in the library: refresh the grid without leaving the tab.
+    NSMutableDictionary<NSString *, NSNumber *> *states = [NSMutableDictionary dictionary];
+    for (NSDictionary *job in YMDownloadQueueSnapshot()) states[job[@"videoID"]] = job[@"state"];
+    BOOL finishedSomething = NO;
+    for (NSString *videoID in self.downloadPrevStates) {
+        NSInteger prev = [self.downloadPrevStates[videoID] integerValue];
+        NSNumber *now = states[videoID];
+        if ((prev == 0 || prev == 1) && (!now || [now integerValue] == 2)) finishedSomething = YES;
+    }
+    self.downloadPrevStates = states;
+    if (finishedSomething) [self reload];
+
+    NSMutableString *signature = [NSMutableString stringWithFormat:@"%d|", paused];
+    for (NSDictionary *job in active) [signature appendFormat:@"%@:%@;", job[@"videoID"], job[@"state"]];
+    if ([signature isEqualToString:self.downloadsSignature]) {
+        for (NSDictionary *job in active) [self updateDownloadRow:job paused:paused];
+        return;
+    }
+    self.downloadsSignature = signature;
+
+    for (UIView *view in [self.downloadsStack.arrangedSubviews copy]) {
+        [self.downloadsStack removeArrangedSubview:view];
+        [view removeFromSuperview];
+    }
+    [self.downloadRowViews removeAllObjects];
+    for (NSDictionary *job in active)
+        [self.downloadsStack addArrangedSubview:[self downloadRowViewForJob:job paused:paused]];
+
+    NSUInteger runningOrQueued = 0;
+    for (NSDictionary *job in active) if ([job[@"state"] integerValue] != 3) runningOrQueued++;
+    self.downloadsHeaderLabel.text = [NSString stringWithFormat:@"%@ (%lu)",
+        [YMLibraryHelpers localizedText:@"LIBRARY_DOWNLOADING_SECTION" fallback:@"Downloading"],
+        (unsigned long)active.count];
+    [self.downloadsPauseButton setImage:[UIImage systemImageNamed:paused ? @"play.circle" : @"pause.circle"]
+                               forState:UIControlStateNormal];
+    self.downloadsPauseButton.hidden = runningOrQueued == 0;
+    self.downloadsPauseButton.accessibilityLabel = [YMLibraryHelpers localizedText:paused ? @"QUEUE_RESUME" : @"QUEUE_PAUSE"
+                                                                          fallback:paused ? @"Resume" : @"Pause"];
+    // Header (36) + rows (70 each), capped so the file grid stays usable;
+    // extra rows scroll inside the panel.
+    CGFloat height = active.count == 0 ? 0 : MIN(36 + (CGFloat)active.count * 70, 36 + 70 * 3);
+    self.downloadsPanel.hidden = active.count == 0;
+    if (fabs(self.downloadsPanelHeightConstraint.constant - height) > 0.5) {
+        [UIView animateWithDuration:0.25 animations:^{
+            self.downloadsPanelHeightConstraint.constant = height;
+            [self.view layoutIfNeeded];
+        }];
+    }
+    if (active.count > 0) {
+        self.emptyLabel.hidden = YES;
+        self.emptyIconView.hidden = YES;
+    } else if (self.rows.count == 0) {
+        [self applyFiltersAndSort];
+    }
 }
 
 - (void)openQueueTapped {
@@ -1584,8 +1828,9 @@ static UIView *YMFindView(UIView *root, Class cls) {
     self.rows = combined;
     [self.collectionView reloadData];
     self.emptyLabel.text = ([self.selectedType isEqualToString:kYMLibraryTypePlaylists] && !viewingPlaylist) ? [YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_NO_PLAYLISTS" fallback:@"No playlists yet"] : LOC(@"DOWNLOAD_LIBRARY_EMPTY");
-    self.emptyLabel.hidden = self.rows.count > 0;
-    self.emptyIconView.hidden = self.rows.count > 0;
+    BOOL hasActiveDownloads = self.downloadRowViews.count > 0;
+    self.emptyLabel.hidden = self.rows.count > 0 || hasActiveDownloads;
+    self.emptyIconView.hidden = self.rows.count > 0 || hasActiveDownloads;
 }
 
 - (void)applyFiltersAndSort {

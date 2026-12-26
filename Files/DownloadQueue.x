@@ -8,6 +8,7 @@ static NSString *YMQLoc(NSString *key, NSString *fallback) {
     return (s.length == 0 || [s isEqualToString:key]) ? fallback : s;
 }
 
+NSString * const YMDownloadQueueChangedNotification = @"YMDownloadQueueChanged";
 static NSString * const kYMQueueChanged = @"YMDownloadQueueChanged";
 static NSString * const kYMQueuePrefKey = @"YMDownloadQueueLastPreference";
 // Unfinished jobs survive an app restart (kill, crash, update): they are
@@ -636,4 +637,37 @@ void YMDownloadQueuePresent(UIViewController *presenter) {
     YMDownloadQueueViewController *vc = [[YMDownloadQueueViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     [presenter presentViewController:nav animated:YES completion:nil];
+}
+
+#pragma mark - Library snapshot API
+
+NSArray<NSDictionary *> *YMDownloadQueueSnapshot(void) {
+    NSMutableArray<NSDictionary *> *snapshot = [NSMutableArray array];
+    for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs) {
+        [snapshot addObject:@{
+            @"videoID": j.videoID ?: @"",
+            @"title": j.title.length ? j.title : (j.videoID ?: @""),
+            @"channel": j.channel ?: @"",
+            @"thumbnailURL": j.thumbnailURL.absoluteString ?: @"",
+            @"state": @(j.state),
+            @"progress": @(j.progress),
+            @"stage": j.stage ?: @"",
+            @"error": j.error ?: @"",
+        }];
+    }
+    return snapshot;
+}
+
+BOOL YMDownloadQueuePaused(void) { return [YMDownloadQueueManager shared].paused; }
+void YMDownloadQueueSetPaused(BOOL paused) { [[YMDownloadQueueManager shared] setPaused:paused]; }
+
+void YMDownloadQueueCancel(NSString *videoID) {
+    YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
+    for (YMQueueJob *j in [m.jobs copy])
+        if ([j.videoID isEqualToString:videoID]) { [m removeJob:j]; return; }
+}
+
+void YMDownloadQueueRetry(NSString *videoID) {
+    for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs)
+        if ([j.videoID isEqualToString:videoID]) { [[YMDownloadQueueManager shared] retryJob:j]; return; }
 }
