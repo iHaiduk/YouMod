@@ -1,25 +1,40 @@
-// DualCaptions.x — second, translated caption row.
+// DualCaptions.x — both caption rows drawn by our own overlay.
 //
-// Native YouTube captions stay as the user set them (original language).
-// This module fetches the same timedtext track with &tlang=<target> (or a
-// real track in the target language when the video has one), parses the VTT
-// cues and draws the current cue in its own overlay label above the native
-// captions (or at the top of the player). Regular videos only: Shorts have
-// their own caption surface and no room for a second row.
+// The original track (bottom) and the translated track (top, fetched with
+// &tlang=<target> or a real track in the target language) are parsed from
+// VTT cues and drawn in identical overlay labels: same style settings,
+// each row independently draggable. While our original row is active the
+// native caption render is hidden so there is no duplicate; if the
+// original cues cannot be fetched (live, network), the native render
+// stays visible as the fallback. Regular videos only: Shorts have their
+// own caption surface and no room for a second row.
 #import "Headers.h"
+
+@interface YMDualWord : NSObject
+@property (nonatomic, assign) NSTimeInterval start;  // -1 = interpolate in cue
+@property (nonatomic, copy) NSString *text;
+@end
+@implementation YMDualWord
+@end
 
 @interface YMDualCue : NSObject
 @property (nonatomic, assign) NSTimeInterval start;
 @property (nonatomic, assign) NSTimeInterval end;
 @property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) NSArray<YMDualWord *> *words;
 @end
 @implementation YMDualCue
 @end
 
-static NSArray<NSLayoutConstraint *> *YMDualConstraints;
-static BOOL YMDualDragging;
-
 @interface YMDualCaptionLabel : UILabel
+@property (nonatomic, strong) NSArray<NSLayoutConstraint *> *ymConstraints;
+@property (nonatomic, copy) NSString *ymManualXKey;
+@property (nonatomic, copy) NSString *ymManualYKey;
+@property (nonatomic, copy) NSString *ymLayoutSignature;
+@property (nonatomic, assign) BOOL ymDragging;
+@property (nonatomic, copy) NSString *ymHighlightKey;
+@property (nonatomic, assign) CGPoint ymGrabOffset;
+@property (nonatomic, assign) BOOL ymMoved;
 @end
 @implementation YMDualCaptionLabel
 // One recognizer grabs and drags. The old design enabled a separate pan
@@ -29,25 +44,24 @@ static BOOL YMDualDragging;
 // dragging (they were nilled), snapping the row back.
 - (void)ymDualHold:(UILongPressGestureRecognizer *)hold {
     UIView *playerView = self.superview;
-    static CGPoint grabOffset;
-    static BOOL moved;
     if (hold.state == UIGestureRecognizerStateBegan) {
         if (!playerView) return;
-        YMDualDragging = YES;
-        moved = NO;
+        self.ymDragging = YES;
+        self.ymMoved = NO;
         CGPoint touch = [hold locationInView:playerView];
-        grabOffset = CGPointMake(self.center.x - touch.x, self.center.y - touch.y);
+        self.ymGrabOffset = CGPointMake(self.center.x - touch.x, self.center.y - touch.y);
         // Free the row from its preset/manual constraints while dragging;
         // the tick rebuilds them from the saved fractions on release.
-        [NSLayoutConstraint deactivateConstraints:YMDualConstraints ?: @[]];
-        YMDualConstraints = nil;
+        [NSLayoutConstraint deactivateConstraints:self.ymConstraints ?: @[]];
+        self.ymConstraints = nil;
+        self.ymLayoutSignature = nil;
         self.transform = CGAffineTransformMakeScale(1.06, 1.06);
         [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     } else if (hold.state == UIGestureRecognizerStateChanged) {
-        if (!playerView || !YMDualDragging) return;
-        moved = YES;
+        if (!playerView || !self.ymDragging) return;
+        self.ymMoved = YES;
         CGPoint touch = [hold locationInView:playerView];
-        CGPoint center = CGPointMake(touch.x + grabOffset.x, touch.y + grabOffset.y);
+        CGPoint center = CGPointMake(touch.x + self.ymGrabOffset.x, touch.y + self.ymGrabOffset.y);
         UIEdgeInsets safe = playerView.safeAreaInsets;
         CGFloat halfW = self.bounds.size.width / 2, halfH = self.bounds.size.height / 2;
         center.x = MIN(MAX(center.x, safe.left + halfW + 4),
@@ -58,16 +72,16 @@ static BOOL YMDualDragging;
     } else if (hold.state == UIGestureRecognizerStateEnded ||
                hold.state == UIGestureRecognizerStateCancelled) {
         // Cleanup first: the label may have left the hierarchy mid-drag,
-        // and a stuck YMDualDragging would freeze the row forever.
+        // and a stuck ymDragging would freeze the row forever.
         self.transform = CGAffineTransformIdentity;
-        BOOL wasDragging = YMDualDragging;
-        YMDualDragging = NO;   // tick rebuilds constraints now
-        if (!wasDragging || !moved || !playerView) return;
+        BOOL wasDragging = self.ymDragging;
+        self.ymDragging = NO;   // tick rebuilds constraints now
+        if (!wasDragging || !self.ymMoved || !playerView) return;
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         CGFloat fx = self.center.x / MAX(playerView.bounds.size.width, 1);
         CGFloat fy = self.center.y / MAX(playerView.bounds.size.height, 1);
-        [defaults setFloat:MIN(MAX(fx, 0), 1) forKey:DualCaptionManualX];
-        [defaults setFloat:MIN(MAX(fy, 0), 1) forKey:DualCaptionManualY];
+        [defaults setFloat:MIN(MAX(fx, 0), 1) forKey:self.ymManualXKey];
+        [defaults setFloat:MIN(MAX(fy, 0), 1) forKey:self.ymManualYKey];
     }
 }
 - (void)drawTextInRect:(CGRect)rect {
@@ -79,8 +93,13 @@ static BOOL YMDualDragging;
 }
 @end
 
-static UILabel *YMDualLabel;
+static YMDualCaptionLabel *YMDualLabel;          // translation row (top)
+static YMDualCaptionLabel *YMDualOriginalLabel;  // original row (bottom)
 static NSArray<YMDualCue *> *YMDualCues;
+static NSArray<YMDualCue *> *YMDualOriginalCues;
+static BOOL YMDualOriginalOff;      // original row turned off in our menu
+static BOOL YMDualNativeHidden;     // we hid the native caption render
+static __weak UIView *YMDualNativeCaptionView;
 static NSString *YMDualVideoID;
 static NSString *YMDualTargetLang;
 static NSString *YMDualOriginalLang;
@@ -88,6 +107,9 @@ static NSUInteger YMDualFetchGeneration;
 static NSTimeInterval YMDualLastTick;
 static BOOL YMDualSuspended;        // captions button turned both rows off
 static BOOL YMDualOwnTrackChange;   // our menu changing the native track
+static BOOL YMDualFetchInFlight;
+static NSTimeInterval YMDualLastFetchAttempt;
+static BOOL YMDualWasEnabled;
 
 static NSString *YMDualBaseLang(NSString *code) {
     return [[code componentsSeparatedByString:@"-"].firstObject lowercaseString] ?: @"";
@@ -107,12 +129,33 @@ static NSInteger YMDualPosition(void) {
     return [defaults objectForKey:DualCaptionPosition] ? INTFORVAL(DualCaptionPosition) : 1;
 }
 
-static BOOL YMDualManualPosition(CGFloat *x, CGFloat *y) {
+static BOOL YMDualManualPosition(NSString *xKey, NSString *yKey, CGFloat *x, CGFloat *y) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if (![defaults objectForKey:DualCaptionManualX] || ![defaults objectForKey:DualCaptionManualY]) return NO;
-    *x = [defaults floatForKey:DualCaptionManualX];
-    *y = [defaults floatForKey:DualCaptionManualY];
+    if (![defaults objectForKey:xKey] || ![defaults objectForKey:yKey]) return NO;
+    *x = [defaults floatForKey:xKey];
+    *y = [defaults floatForKey:yKey];
     return YES;
+}
+
+// Hide/restore the native caption render. Only hidden while our original
+// row actually has cues; every other path restores it (fallback).
+static void YMDualSetNativeHidden(YTPlayerViewController *player, BOOL hidden) {
+    UIView *captionView = nil;
+    @try {
+        id overlay = [player activeVideoPlayerOverlay];
+        captionView = [[overlay valueForKey:@"_captionOverlayViewController"] view];
+    } @catch (id ex) {}
+    if (captionView && captionView != [player playerView]) {
+        if (YMDualNativeCaptionView && YMDualNativeCaptionView != captionView)
+            YMDualNativeCaptionView.alpha = 1;   // never leave a stale view hidden
+        YMDualNativeCaptionView = captionView;
+        captionView.alpha = hidden ? 0 : 1;
+        captionView.transform = CGAffineTransformIdentity;
+        YMDualNativeHidden = hidden;
+    } else if (!hidden && YMDualNativeHidden) {
+        YMDualNativeCaptionView.alpha = 1;
+        YMDualNativeHidden = NO;
+    }
 }
 
 static NSTimeInterval YMDualParseTime(NSString *stamp) {
@@ -137,9 +180,47 @@ static NSArray<YMDualCue *> *YMDualParseVTT(NSString *vtt) {
         NSArray<NSString *> *stamps = [lines[timing] componentsSeparatedByString:@" --> "];
         if (stamps.count < 2) continue;
         NSMutableArray<NSString *> *textLines = [NSMutableArray array];
+        NSMutableArray<YMDualWord *> *words = [NSMutableArray array];
+        NSRegularExpression *wordTime = [NSRegularExpression
+            regularExpressionWithPattern:@"<([0-9:.]+)>" options:0 error:nil];
         for (NSUInteger i = timing + 1; i < lines.count; i++) {
-            NSString *line = [tags stringByReplacingMatchesInString:lines[i] options:0
-                                                               range:NSMakeRange(0, lines[i].length)
+            NSString *raw = lines[i];
+            // Word timings where the track has them (auto captions embed
+            // <00:00:01.000>word); manual tracks get start=-1 and the
+            // highlight interpolates inside the cue by word length.
+            NSTimeInterval pendingStart = -1;
+            NSUInteger cursor = 0;
+            for (NSTextCheckingResult *match in [wordTime matchesInString:raw options:0
+                                                                    range:NSMakeRange(0, raw.length)]) {
+                NSString *before = [tags stringByReplacingMatchesInString:
+                    [raw substringWithRange:NSMakeRange(cursor, match.range.location - cursor)]
+                    options:0 range:NSMakeRange(0, match.range.location - cursor) withTemplate:@""];
+                for (NSString *token in [before componentsSeparatedByCharactersInSet:
+                        NSCharacterSet.whitespaceCharacterSet]) {
+                    if (token.length == 0) continue;
+                    YMDualWord *word = [YMDualWord new];
+                    word.start = pendingStart;
+                    word.text = token;
+                    [words addObject:word];
+                    pendingStart = -1;
+                }
+                pendingStart = YMDualParseTime([raw substringWithRange:[match rangeAtIndex:1]]);
+                cursor = NSMaxRange(match.range);
+            }
+            NSString *tail = [tags stringByReplacingMatchesInString:
+                [raw substringFromIndex:cursor] options:0
+                range:NSMakeRange(0, raw.length - cursor) withTemplate:@""];
+            for (NSString *token in [tail componentsSeparatedByCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet]) {
+                if (token.length == 0) continue;
+                YMDualWord *word = [YMDualWord new];
+                word.start = pendingStart;
+                word.text = token;
+                [words addObject:word];
+                pendingStart = -1;
+            }
+            NSString *line = [tags stringByReplacingMatchesInString:raw options:0
+                                                               range:NSMakeRange(0, raw.length)
                                                         withTemplate:@""];
             line = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             if (line.length > 0) [textLines addObject:line];
@@ -150,36 +231,64 @@ static NSArray<YMDualCue *> *YMDualParseVTT(NSString *vtt) {
         NSString *endStamp = [stamps[1] componentsSeparatedByString:@" "].firstObject;
         cue.end = YMDualParseTime(endStamp);
         cue.text = [textLines componentsJoinedByString:@"\n"];
+        cue.words = words;
         [cues addObject:cue];
     }
     return cues;
 }
 
+static void YMDualHideRow(YMDualCaptionLabel *label) {
+    if (label.ymDragging) return;   // cue gap must not hide a row mid-drag
+    label.hidden = YES;
+    label.text = nil;
+    label.ymHighlightKey = nil;
+}
+
 static void YMDualHide(void) {
-    YMDualLabel.hidden = YES;
-    YMDualLabel.text = nil;
+    YMDualHideRow(YMDualLabel);
+    YMDualHideRow(YMDualOriginalLabel);
 }
 
 static void YMDualReset(void) {
     YMDualFetchGeneration++;
     YMDualCues = nil;
+    YMDualOriginalCues = nil;
     YMDualVideoID = nil;
     YMDualTargetLang = nil;
     YMDualOriginalLang = nil;
     YMDualHide();
+    // Native render back until the new original cues prove themselves.
+    if (YMDualNativeHidden) {
+        YMDualNativeCaptionView.alpha = 1;
+        YMDualNativeHidden = NO;
+    }
+}
+
+// Timedtext URL of the track picked as the original row.
+static NSURL *YMDualOriginalCaptionURL(YTPlayerViewController *player) {
+    NSArray<YMCaptionTrack *> *tracks = nil;
+    @try { tracks = YMCaptionTracksFromPlayer(player); } @catch (id ex) {}
+    if (tracks.count == 0) return nil;
+    NSString *originalLang = nil;
+    @try { originalLang = [[player.activeVideo activeCaptionTrack] languageCode]; } @catch (id ex) {}
+    for (YMCaptionTrack *track in tracks)
+        if ([track.languageCode isEqualToString:originalLang])
+            return [NSURL URLWithString:track.vttURL];
+    for (YMCaptionTrack *track in tracks)
+        if ([YMDualBaseLang(track.languageCode) isEqualToString:YMDualBaseLang(originalLang)])
+            return [NSURL URLWithString:track.vttURL];
+    return nil;
 }
 
 // Pick the timedtext URL for the translated row: a real track in the target
-// language if the video has one (and another track exists for the native
-// row), otherwise the first non-target track with &tlang= auto-translation.
+// language if the video has one (and another track exists for the original
+// row), otherwise the original track with &tlang= auto-translation.
 static NSURL *YMDualCaptionURL(YTPlayerViewController *player, NSString *target) {
     NSArray<YMCaptionTrack *> *tracks = nil;
     @try { tracks = YMCaptionTracksFromPlayer(player); } @catch (id ex) {}
     if (tracks.count == 0) return nil;
     YMCaptionTrack *targetTrack = nil;
     YMCaptionTrack *baseTrack = nil;
-    // Translate from the track the user picked as the original row, so
-    // changing the original changes what the translation is made from.
     NSString *originalLang = nil;
     @try { originalLang = [[player.activeVideo activeCaptionTrack] languageCode]; } @catch (id ex) {}
     for (YMCaptionTrack *track in tracks) {
@@ -191,45 +300,79 @@ static NSURL *YMDualCaptionURL(YTPlayerViewController *player, NSString *target)
             baseTrack = track;
         }
     }
-    if (!baseTrack) return nil; // only the target language exists; native row already shows it
+    for (YMCaptionTrack *track in tracks)
+        if ([track.languageCode isEqualToString:originalLang]) { baseTrack = track; break; }
+    if (!baseTrack) return nil; // only the target language exists; original row already shows it
     if (targetTrack) return [NSURL URLWithString:targetTrack.vttURL];
     NSString *url = [NSString stringWithFormat:@"%@&tlang=%@", baseTrack.vttURL, target];
     return [NSURL URLWithString:url];
 }
 
+static void YMDualFetchCues(NSURL *url, NSUInteger generation, BOOL original) {
+    if (!url) return;
+    [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation == YMDualFetchGeneration) YMDualFetchInFlight = NO;
+        });
+        NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+        if (error || data.length == 0 || (status != 0 && status != 200)) return;
+        NSString *vtt = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (vtt.length == 0) return;
+        NSArray<YMDualCue *> *cues = YMDualParseVTT(vtt);
+        if (cues.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != YMDualFetchGeneration) return;
+            if (original) YMDualOriginalCues = cues;
+            else YMDualCues = cues;
+        });
+    }] resume];
+}
+
 static void YMDualFetch(YTPlayerViewController *player) {
-    if (!IS_ENABLED(DualCaptions) || YMDualSuspended || !YMDualTargetLanguage()) { YMDualReset(); return; }
+    if (!IS_ENABLED(DualCaptions) || YMDualSuspended) return;
     NSString *videoID = nil;
     @try { videoID = [player contentVideoID] ?: [player currentVideoID]; } @catch (id ex) {}
     NSString *target = YMDualTargetLanguage();
     NSString *original = nil;
     @try { original = [[player.activeVideo activeCaptionTrack] languageCode]; } @catch (id ex) {}
     if (videoID.length == 0) return;
-    if ([videoID isEqualToString:YMDualVideoID] && [target isEqualToString:YMDualTargetLang] &&
-        [YMDualBaseLang(original) isEqualToString:YMDualBaseLang(YMDualOriginalLang)] && YMDualCues) return;
-    NSURL *url = YMDualCaptionURL(player, target);
-    if (!url) { YMDualReset(); return; }
+    BOOL sameVideo = [videoID isEqualToString:YMDualVideoID] &&
+        [YMDualBaseLang(original) isEqualToString:YMDualBaseLang(YMDualOriginalLang)] &&
+        ((target == nil && YMDualTargetLang == nil) || [target isEqualToString:YMDualTargetLang]);
+    BOOL originalDone = YMDualOriginalOff || YMDualOriginalCues || original.length == 0;
+    BOOL translationDone = !target || YMDualCues;
+    if (sameVideo && originalDone && translationDone) return;
+    // One attempt at a time, retries backed off: the tick must never
+    // storm timedtext or invalidate its own in-flight answers.
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (YMDualFetchInFlight) return;
+    if (sameVideo && now - YMDualLastFetchAttempt < 15) return;
+    NSURL *originalURL = (!sameVideo || !originalDone) && !YMDualOriginalOff
+        ? YMDualOriginalCaptionURL(player) : nil;
+    NSURL *translationURL = (!sameVideo || !translationDone) && target
+        ? YMDualCaptionURL(player, target) : nil;
+    if (!originalURL && !translationURL) {
+        if (!sameVideo) YMDualReset();
+        YMDualLastFetchAttempt = now;
+        return;
+    }
+    if (!sameVideo) {
+        YMDualCues = nil;
+        YMDualOriginalCues = nil;
+    }
     YMDualVideoID = [videoID copy];
     YMDualTargetLang = [target copy];
     YMDualOriginalLang = [original copy];
-    YMDualCues = nil;
     NSUInteger generation = ++YMDualFetchGeneration;
-    [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        if (error || data.length == 0) return;
-        NSString *vtt = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (vtt.length == 0) return;
-        NSArray<YMDualCue *> *cues = YMDualParseVTT(vtt);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (generation != YMDualFetchGeneration) return; // video/settings changed meanwhile
-            YMDualCues = cues;
-        });
-    }] resume];
+    YMDualFetchInFlight = YES;
+    YMDualLastFetchAttempt = now;
+    YMDualFetchCues(originalURL, generation, YES);
+    YMDualFetchCues(translationURL, generation, NO);
+    if (!originalURL || !translationURL) YMDualFetchInFlight = NO;
 }
 
+// One shared format for both rows: size, weight, background.
 static void YMDualApplyStyle(void) {
-    if (!YMDualLabel) return;
-    // One-time migration: the first version defaulted to a large bold row;
-    // reset anyone still on that default to the compact style.
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     if (![defaults boolForKey:@"YouModDualCaptionStyleV2"]) {
         [defaults setBool:YES forKey:@"YouModDualCaptionStyleV2"];
@@ -240,127 +383,140 @@ static void YMDualApplyStyle(void) {
     }
     CGFloat size = [defaults floatForKey:DualCaptionSize];
     if (size < 10 || size > 24) size = 13;
-    YMDualLabel.font = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+    NSInteger weight = [defaults objectForKey:DualCaptionWeight]
+        ? [defaults integerForKey:DualCaptionWeight] : 1;
+    UIFontWeight fontWeight = weight == 0 ? UIFontWeightRegular
+        : weight == 2 ? UIFontWeightBold : UIFontWeightSemibold;
     NSInteger background = [defaults objectForKey:DualCaptionBackground]
         ? [defaults integerForKey:DualCaptionBackground] : 1;
-    switch (background) {
-        case 0:
-            YMDualLabel.backgroundColor = [UIColor clearColor];
-            YMDualLabel.layer.shadowColor = [UIColor blackColor].CGColor;
-            YMDualLabel.layer.shadowOpacity = 0.9;
-            YMDualLabel.layer.shadowRadius = 2;
-            YMDualLabel.layer.shadowOffset = CGSizeMake(0, 1);
-            break;
-        case 2:
-            YMDualLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.8];
-            YMDualLabel.layer.shadowOpacity = 0;
-            break;
-        default:
-            YMDualLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
-            YMDualLabel.layer.shadowOpacity = 0;
-            break;
+    for (YMDualCaptionLabel *label in @[YMDualLabel ?: [NSNull null],
+                                        YMDualOriginalLabel ?: [NSNull null]]) {
+        if (![label isKindOfClass:[YMDualCaptionLabel class]]) continue;
+        label.font = [UIFont systemFontOfSize:size weight:fontWeight];
+        switch (background) {
+            case 0:
+                label.backgroundColor = [UIColor clearColor];
+                label.layer.shadowColor = [UIColor blackColor].CGColor;
+                label.layer.shadowOpacity = 0.9;
+                label.layer.shadowRadius = 2;
+                label.layer.shadowOffset = CGSizeMake(0, 1);
+                break;
+            case 2:
+                label.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.8];
+                label.layer.shadowOpacity = 0;
+                break;
+            default:
+                label.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+                label.layer.shadowOpacity = 0;
+                break;
+        }
     }
 }
 
-static void YMDualEnsureLabel(UIView *playerView) {
-    if (!playerView) return;
-    if (!YMDualLabel) {
-        YMDualLabel = [YMDualCaptionLabel new];
-        YMDualLabel.numberOfLines = 0;
-        YMDualLabel.textAlignment = NSTextAlignmentCenter;
-        YMDualLabel.textColor = [UIColor whiteColor];
-        YMDualLabel.layer.cornerRadius = 6;
-        YMDualLabel.layer.masksToBounds = YES;
-        YMDualLabel.userInteractionEnabled = YES;
-        UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
-            initWithTarget:YMDualLabel action:@selector(ymDualHold:)];
-        hold.minimumPressDuration = 0.6;
-        hold.allowableMovement = 30;
-        // Once the row is grabbed, the player's own gestures must not
-        // also take the finger (seek/controls while dragging).
-        hold.cancelsTouchesInView = YES;
-        [YMDualLabel addGestureRecognizer:hold];
-        YMDualLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        YMDualLabel.hidden = YES;
+static YMDualCaptionLabel *YMDualMakeLabel(NSString *xKey, NSString *yKey) {
+    YMDualCaptionLabel *label = [YMDualCaptionLabel new];
+    label.numberOfLines = 0;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.textColor = [UIColor whiteColor];
+    label.layer.cornerRadius = 6;
+    label.layer.masksToBounds = YES;
+    label.userInteractionEnabled = YES;
+    label.ymManualXKey = xKey;
+    label.ymManualYKey = yKey;
+    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:label action:@selector(ymDualHold:)];
+    hold.minimumPressDuration = 0.6;
+    hold.allowableMovement = 30;
+    hold.cancelsTouchesInView = YES;
+    [label addGestureRecognizer:hold];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.hidden = YES;
+    return label;
+}
+
+// Presets: original at the bottom, translation at the top (position
+// setting can move the translation above the original row or center).
+// A dragged position per row wins over its preset.
+static void YMDualEnsureRow(YMDualCaptionLabel *label, BOOL original, UIView *playerView) {
+    if (!label || !playerView) return;
+    if (label.superview != playerView) {
+        [label removeFromSuperview];
+        [playerView addSubview:label];
+        label.ymConstraints = nil;
+        label.ymLayoutSignature = nil;
     }
-    if (YMDualLabel.superview != playerView) {
-        [YMDualLabel removeFromSuperview];
-        [playerView addSubview:YMDualLabel];
-        YMDualConstraints = nil; // force re-layout below
-    }
-    // Rebuild constraints every time the position may have changed;
-    // cheap enough at tick rate because we only rebuild on change.
-    NSInteger position = YMDualPosition();
+    NSInteger position = original ? 0 : YMDualPosition();
     CGFloat manualX = 0, manualY = 0;
-    BOOL manual = YMDualManualPosition(&manualX, &manualY);
-    static NSInteger lastPosition = -1;
-    static __weak UIView *lastPlayerView = nil;
-    static CGSize lastBounds = {0, 0};
-    static CGFloat lastManualX = -1, lastManualY = -1;
-    static BOOL lastManual = NO;
-    BOOL boundsChanged = !CGSizeEqualToSize(lastBounds, playerView.bounds.size);
-    if (!YMDualDragging &&
-        (!YMDualConstraints || position != lastPosition || lastPlayerView != playerView ||
-        manual != lastManual ||
-        (manual && (boundsChanged || manualX != lastManualX || manualY != lastManualY)))) {
-        lastPosition = position;
-        lastManual = manual;
-        lastPlayerView = playerView;
-        lastBounds = playerView.bounds.size;
-        lastManualX = manualX; lastManualY = manualY;
-        [NSLayoutConstraint deactivateConstraints:YMDualConstraints ?: @[]];
+    BOOL manual = YMDualManualPosition(label.ymManualXKey, label.ymManualYKey, &manualX, &manualY);
+    NSString *signature = [NSString stringWithFormat:@"%ld|%d|%.3f|%.3f|%.0fx%.0f",
+        (long)position, manual, manualX, manualY,
+        playerView.bounds.size.width, playerView.bounds.size.height];
+    if (!label.ymDragging &&
+        (!label.ymConstraints || ![signature isEqualToString:label.ymLayoutSignature])) {
+        label.ymLayoutSignature = signature;
+        [NSLayoutConstraint deactivateConstraints:label.ymConstraints ?: @[]];
         NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithObjects:
-            [YMDualLabel.widthAnchor constraintLessThanOrEqualToAnchor:playerView.widthAnchor multiplier:0.92],
-            [YMDualLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.leadingAnchor constant:8],
-            [YMDualLabel.trailingAnchor constraintLessThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.trailingAnchor constant:-8],
+            [label.widthAnchor constraintLessThanOrEqualToAnchor:playerView.widthAnchor multiplier:0.92],
+            [label.leadingAnchor constraintGreaterThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.leadingAnchor constant:8],
+            [label.trailingAnchor constraintLessThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.trailingAnchor constant:-8],
             nil];
         if (manual) {
-            // Dragged position, stored as fractions so it survives
-            // rotation and the next video.
-            // Center below required priority: a wider/taller next cue at
-            // the edge must yield to the safe-area inequalities, not break
-            // an arbitrary required constraint.
-            NSLayoutConstraint *centerX = [NSLayoutConstraint constraintWithItem:YMDualLabel
+            NSLayoutConstraint *centerX = [NSLayoutConstraint constraintWithItem:label
                 attribute:NSLayoutAttributeCenterX relatedBy:NSLayoutRelationEqual
                 toItem:playerView attribute:NSLayoutAttributeLeading multiplier:1
                 constant:manualX * playerView.bounds.size.width];
             centerX.priority = UILayoutPriorityDefaultHigh;
-            NSLayoutConstraint *centerY = [NSLayoutConstraint constraintWithItem:YMDualLabel
+            NSLayoutConstraint *centerY = [NSLayoutConstraint constraintWithItem:label
                 attribute:NSLayoutAttributeCenterY relatedBy:NSLayoutRelationEqual
                 toItem:playerView attribute:NSLayoutAttributeTop multiplier:1
                 constant:manualY * playerView.bounds.size.height];
             centerY.priority = UILayoutPriorityDefaultHigh;
             [constraints addObject:centerX];
             [constraints addObject:centerY];
-            [constraints addObject:[YMDualLabel.topAnchor
+            [constraints addObject:[label.topAnchor
                 constraintGreaterThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.topAnchor constant:4]];
-            [constraints addObject:[YMDualLabel.bottomAnchor
+            [constraints addObject:[label.bottomAnchor
                 constraintLessThanOrEqualToAnchor:playerView.safeAreaLayoutGuide.bottomAnchor constant:-4]];
         } else {
-            [constraints addObject:[YMDualLabel.centerXAnchor constraintEqualToAnchor:playerView.centerXAnchor]];
-            switch (position) {
+            [constraints addObject:[label.centerXAnchor constraintEqualToAnchor:playerView.centerXAnchor]];
+            if (original) {
+                [constraints addObject:[label.bottomAnchor
+                    constraintEqualToAnchor:playerView.safeAreaLayoutGuide.bottomAnchor constant:-48]];
+            } else switch (position) {
                 case 1: // literally at the top, minimal safe-area inset
-                    [constraints addObject:[YMDualLabel.topAnchor
+                    [constraints addObject:[label.topAnchor
                         constraintEqualToAnchor:playerView.safeAreaLayoutGuide.topAnchor constant:8]];
                     break;
-                case 2: // center (explicit choice only)
-                    [constraints addObject:[YMDualLabel.centerYAnchor constraintEqualToAnchor:playerView.centerYAnchor]];
+                case 2:
+                    [constraints addObject:[label.centerYAnchor constraintEqualToAnchor:playerView.centerYAnchor]];
                     break;
-                default: // bottom, above the native caption row and seekbar
-                    [constraints addObject:[YMDualLabel.bottomAnchor constraintEqualToAnchor:playerView.bottomAnchor constant:-64]];
+                default: // above the original row
+                    [constraints addObject:[label.bottomAnchor
+                        constraintEqualToAnchor:playerView.safeAreaLayoutGuide.bottomAnchor constant:-110]];
                     break;
             }
         }
-        YMDualConstraints = constraints;
+        label.ymConstraints = constraints;
         [NSLayoutConstraint activateConstraints:constraints];
     }
+    [playerView bringSubviewToFront:label];
+}
+
+static void YMDualEnsureLabels(UIView *playerView) {
+    if (!playerView) return;
+    if (!YMDualLabel)
+        YMDualLabel = YMDualMakeLabel(DualCaptionManualX, DualCaptionManualY);
+    if (!YMDualOriginalLabel)
+        YMDualOriginalLabel = YMDualMakeLabel(DualCaptionOriginalManualX, DualCaptionOriginalManualY);
+    YMDualEnsureRow(YMDualOriginalLabel, YES, playerView);
+    YMDualEnsureRow(YMDualLabel, NO, playerView);
     YMDualApplyStyle();
-    [playerView bringSubviewToFront:YMDualLabel];
 }
 
 #pragma mark - In-player menu
 
 static void YMDualRefresh(YTPlayerViewController *player) {
+    YMDualSuspended = NO;
     YMDualReset();
     if (IS_ENABLED(DualCaptions)) YMDualFetch(player);
 }
@@ -401,6 +557,7 @@ static void YMDualRefresh(YTPlayerViewController *player) {
     NSString *target = YMDualBaseLang(YMDualTargetLanguage());
     NSString *activeCode = nil;
     @try { activeCode = [[self activeTrack] languageCode]; } @catch (id ex) {}
+    YMDualOriginalOff = NO;
     // Already on a track that differs from the translation: keep it.
     if ([self activeTrack] && ![YMDualBaseLang(activeCode) isEqualToString:target]) return;
     id pick = nil;
@@ -418,7 +575,7 @@ static void YMDualRefresh(YTPlayerViewController *player) {
 - (void)setDualEnabled:(BOOL)enabled {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setBool:enabled forKey:DualCaptions];
-    if (enabled && YMDualTargetLanguage()) [self ensureOriginalTrack];
+    if (enabled) { YMDualOriginalOff = NO; [self ensureOriginalTrack]; }
     YMDualRefresh(self.player);
     [self.tableView reloadData];
 }
@@ -460,7 +617,7 @@ static void YMDualRefresh(YTPlayerViewController *player) {
         case 0: return 1;
         case 1: return self.nativeTracks.count ? (NSInteger)self.nativeTracks.count + 1 : 1;
         case 2: return (NSInteger)[self languages].count + 1;
-        default: return 6;
+        default: return 8;
     }
 }
 
@@ -550,12 +707,29 @@ static void YMDualRefresh(YTPlayerViewController *player) {
                     cell.textLabel.text = LOC(@"DUAL_CAPTIONS_BIGGER");
                     cell.detailTextLabel.text = [NSString stringWithFormat:@"%.0f", size];
                     break;
-                case 4:
+                case 4: {
+                    NSArray<NSString *> *weights = @[LOC(@"DUAL_CAPTIONS_WEIGHT_REGULAR"),
+                        LOC(@"DUAL_CAPTIONS_WEIGHT_SEMIBOLD"), LOC(@"DUAL_CAPTIONS_WEIGHT_BOLD")];
+                    NSInteger weight = [defaults objectForKey:DualCaptionWeight]
+                        ? [defaults integerForKey:DualCaptionWeight] : 1;
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_WEIGHT");
+                    cell.detailTextLabel.text = weights[MIN(MAX(weight, 0), 2)];
+                    break;
+                }
+                case 5: {
+                    BOOL highlight = [defaults boolForKey:DualCaptionWordHighlight];
+                    cell.textLabel.text = LOC(@"DUAL_CAPTIONS_WORD_HIGHLIGHT");
+                    cell.detailTextLabel.text = highlight ? LOC(@"DUAL_CAPTIONS_ON") : LOC(@"DUAL_CAPTIONS_OFF");
+                    cell.accessoryType = highlight ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+                    break;
+                }
+                case 6:
                     cell.textLabel.text = LOC(@"DUAL_CAPTIONS_TRANSCRIPT");
                     break;
                 default: {
                     CGFloat mx = 0, my = 0;
-                    BOOL manual = YMDualManualPosition(&mx, &my);
+                    BOOL manual = YMDualManualPosition(DualCaptionManualX, DualCaptionManualY, &mx, &my) ||
+                        YMDualManualPosition(DualCaptionOriginalManualX, DualCaptionOriginalManualY, &mx, &my);
                     cell.textLabel.text = LOC(@"DUAL_CAPTIONS_RESET_POSITION");
                     cell.detailTextLabel.text = manual ? LOC(@"DUAL_CAPTIONS_MANUAL_POSITION") : nil;
                     if (!manual) {
@@ -581,6 +755,7 @@ static void YMDualRefresh(YTPlayerViewController *player) {
         case 1: {
             if (self.nativeTracks.count == 0) return;
             id track = indexPath.row == 0 ? nil : self.nativeTracks[indexPath.row - 1];
+            YMDualOriginalOff = (track == nil);
             YMDualOwnTrackChange = YES;
             @try { [self.player.activeVideo setActiveCaptionTrack:track source:0]; } @catch (id ex) {}
             YMDualOwnTrackChange = NO;
@@ -638,9 +813,26 @@ static void YMDualRefresh(YTPlayerViewController *player) {
                     YMDualApplyStyle();
                     break;
                 }
+                case 4: {
+                    NSInteger weight = [defaults objectForKey:DualCaptionWeight]
+                        ? [defaults integerForKey:DualCaptionWeight] : 1;
+                    [defaults setInteger:(weight + 1) % 3 forKey:DualCaptionWeight];
+                    YMDualApplyStyle();
+                    break;
+                }
                 case 5:
+                    [defaults setBool:![defaults boolForKey:DualCaptionWordHighlight]
+                               forKey:DualCaptionWordHighlight];
+                    YMDualLabel.ymHighlightKey = nil;
+                    YMDualOriginalLabel.ymHighlightKey = nil;
+                    break;
+                case 7:
                     [defaults removeObjectForKey:DualCaptionManualX];
                     [defaults removeObjectForKey:DualCaptionManualY];
+                    [defaults removeObjectForKey:DualCaptionOriginalManualX];
+                    [defaults removeObjectForKey:DualCaptionOriginalManualY];
+                    YMDualLabel.ymLayoutSignature = nil;
+                    YMDualOriginalLabel.ymLayoutSignature = nil;
                     break;
                 default: {
                     [self dismissViewControllerAnimated:YES completion:^{
@@ -674,44 +866,147 @@ void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceVie
     [presenter presentViewController:nav animated:YES completion:nil];
 }
 
+static YMDualCue *YMDualCueAtTime(NSArray<YMDualCue *> *cues, NSTimeInterval time) {
+    for (YMDualCue *cue in cues) {
+        if (time >= cue.start && time < cue.end) return cue;
+        if (cue.start > time) break;
+    }
+    return nil;
+}
+
+// Index of the word being spoken. Real word timings when the track has
+// them; otherwise interpolated inside the cue proportionally to word
+// length (an estimate, manual tracks carry no word timing).
+static NSInteger YMDualCurrentWordIndex(YMDualCue *cue, NSTimeInterval time) {
+    if (cue.words.count == 0) return -1;
+    BOOL timed = NO;
+    for (YMDualWord *word in cue.words) if (word.start >= 0) { timed = YES; break; }
+    if (timed) {
+        NSInteger index = 0;
+        for (NSInteger i = 0; i < (NSInteger)cue.words.count; i++) {
+            NSTimeInterval start = cue.words[i].start >= 0 ? cue.words[i].start : cue.start;
+            if (time >= start) index = i;
+            else break;
+        }
+        return index;
+    }
+    NSTimeInterval duration = MAX(cue.end - cue.start, 0.1);
+    CGFloat total = 0;
+    for (YMDualWord *word in cue.words) total += word.text.length + 1;
+    CGFloat elapsed = (time - cue.start) / duration * total;
+    CGFloat acc = 0;
+    for (NSInteger i = 0; i < (NSInteger)cue.words.count; i++) {
+        acc += cue.words[i].text.length + 1;
+        if (elapsed < acc) return i;
+    }
+    return (NSInteger)cue.words.count - 1;
+}
+
+static void YMDualShowRow(YMDualCaptionLabel *label, NSArray<YMDualCue *> *cues, NSTimeInterval time) {
+    YMDualCue *current = YMDualCueAtTime(cues, time);
+    if (!current) { YMDualHideRow(label); label.ymHighlightKey = nil; return; }
+    BOOL highlight = [[NSUserDefaults standardUserDefaults] boolForKey:DualCaptionWordHighlight];
+    NSInteger wordIndex = highlight ? YMDualCurrentWordIndex(current, time) : -1;
+    NSString *key = [NSString stringWithFormat:@"%@|%ld|%d", current.text, (long)wordIndex, highlight];
+    if (![key isEqualToString:label.ymHighlightKey]) {
+        label.ymHighlightKey = key;
+        if (!highlight || wordIndex < 0) {
+            label.attributedText = nil;
+            label.text = current.text;
+        } else {
+            // Same size, heavier weight + accent color on the spoken
+            // word; centered row, width change is a few points at most.
+            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+            CGFloat size = [defaults floatForKey:DualCaptionSize];
+            if (size < 10 || size > 24) size = 13;
+            NSInteger weight = [defaults objectForKey:DualCaptionWeight]
+                ? [defaults integerForKey:DualCaptionWeight] : 1;
+            UIFontWeight base = weight == 0 ? UIFontWeightRegular
+                : weight == 2 ? UIFontWeightBold : UIFontWeightSemibold;
+            NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+                initWithString:current.text attributes:@{
+                    NSFontAttributeName: [UIFont systemFontOfSize:size weight:base],
+                    NSForegroundColorAttributeName: [UIColor whiteColor]}];
+            // Locate the word in the cue text by scanning tokens in order.
+            NSUInteger searchFrom = 0;
+            for (NSInteger i = 0; i <= wordIndex && i < (NSInteger)current.words.count; i++) {
+                NSString *token = current.words[i].text;
+                NSRange range = [current.text rangeOfString:token options:0
+                    range:NSMakeRange(searchFrom, current.text.length - searchFrom)];
+                if (range.location == NSNotFound) break;
+                if (i == wordIndex) {
+                    [text addAttributes:@{
+                        NSFontAttributeName: [UIFont systemFontOfSize:size weight:UIFontWeightHeavy],
+                        NSForegroundColorAttributeName: [UIColor systemYellowColor],
+                        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle)}
+                        range:range];
+                }
+                searchFrom = NSMaxRange(range);
+            }
+            label.attributedText = text;
+        }
+    }
+    label.hidden = NO;
+}
+
 static void YMDualTick(YTPlayerViewController *player) {
-    if (YMDualDragging) return;   // cue gap must not hide the row mid-drag
-    if (!IS_ENABLED(DualCaptions) || YMDualSuspended || !YMDualTargetLanguage()) {
-        if (YMDualLabel && !YMDualLabel.hidden) YMDualHide();
+    BOOL enabledNow = IS_ENABLED(DualCaptions);
+    if (enabledNow && !YMDualWasEnabled) YMDualSuspended = NO;  // turned on in Settings
+    YMDualWasEnabled = enabledNow;
+    if (!enabledNow || YMDualSuspended) {
+        YMDualHide();
+        YMDualSetNativeHidden(player, NO);
         return;
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (now - YMDualLastTick < 0.2) return;
     YMDualLastTick = now;
-    BOOL vertical = NO, ad = NO;
+    BOOL vertical = NO, ad = NO, live = NO;
     @try { vertical = [player isCurrentVideoVertical]; } @catch (id ex) {}
     @try { ad = [player isPlayingAd]; } @catch (id ex) {}
-    if (vertical || ad) { YMDualHide(); return; }
-    // Fetch lazily too: didActivate can fire before caption tracks are known.
-    if (!YMDualCues) YMDualFetch(player);
-    if (YMDualCues.count == 0) { YMDualHide(); return; }
-    NSTimeInterval time = 0;
-    @try { time = [player currentVideoMediaTime]; } @catch (id ex) {}
-    YMDualCue *current = nil;
-    for (YMDualCue *cue in YMDualCues) {
-        if (time >= cue.start && time < cue.end) { current = cue; break; }
-        if (cue.start > time) break;
+    @try { live = player.activeVideo.singleVideo.isLivePlayback; } @catch (id ex) {}
+    if (vertical || ad || live) {   // live cues never refresh: native render
+        YMDualHide();
+        YMDualSetNativeHidden(player, NO);
+        return;
     }
-    if (!current) { YMDualHide(); return; }
+    // Enabled from Settings while no track is active: pick one so the
+    // original row can render (CC-off suspension above still wins).
+    @try {
+        if (!YMDualOriginalOff && ![player.activeVideo activeCaptionTrack]) {
+            NSArray *tracks = [player.activeVideo availableCaptionTracks];
+            NSString *target = YMDualBaseLang(YMDualTargetLanguage());
+            id pick = nil;
+            for (id track in tracks) {
+                NSString *code = nil;
+                @try { code = [track languageCode]; } @catch (id ex) {}
+                if (code.length && ![YMDualBaseLang(code) isEqualToString:target]) { pick = track; break; }
+            }
+            if (!pick) pick = tracks.firstObject;
+            if (pick) {
+                YMDualOwnTrackChange = YES;
+                [player.activeVideo setActiveCaptionTrack:pick source:0];
+                YMDualOwnTrackChange = NO;
+            }
+        }
+    } @catch (id ex) { YMDualOwnTrackChange = NO; }
+    YMDualFetch(player);
     UIView *playerView = nil;
     @try { playerView = [player playerView]; } @catch (id ex) {}
-    if (!playerView) { YMDualHide(); return; }
-    YMDualEnsureLabel(playerView);
-    if (![YMDualLabel.text isEqualToString:current.text]) YMDualLabel.text = current.text;
-    YMDualLabel.hidden = NO;
-    // Native row sits a little higher than stock so the two rows and the
-    // seekbar do not crowd each other.
-    @try {
-        id overlay = [player activeVideoPlayerOverlay];
-        UIView *captionView = [[overlay valueForKey:@"_captionOverlayViewController"] view];
-        if (captionView && captionView != playerView)
-            captionView.transform = CGAffineTransformMakeTranslation(0, -14);
-    } @catch (id ex) {}
+    if (!playerView) { YMDualHide(); YMDualSetNativeHidden(player, NO); return; }
+    YMDualEnsureLabels(playerView);
+    NSTimeInterval time = 0;
+    @try { time = [player currentVideoMediaTime]; } @catch (id ex) {}
+    // Original row: our overlay when cues arrived, native render as the
+    // fallback when they did not (live, network, no track).
+    BOOL originalOurs = !YMDualOriginalOff && YMDualOriginalCues.count > 0;
+    YMDualSetNativeHidden(player, originalOurs);
+    if (originalOurs) YMDualShowRow(YMDualOriginalLabel, YMDualOriginalCues, time);
+    else YMDualHideRow(YMDualOriginalLabel);
+    if (YMDualTargetLanguage() && YMDualCues.count > 0)
+        YMDualShowRow(YMDualLabel, YMDualCues, time);
+    else
+        YMDualHideRow(YMDualLabel);
 }
 
 %hook YTSingleVideoController
@@ -719,12 +1014,13 @@ static void YMDualTick(YTPlayerViewController *player) {
 // follows it: off hides both, on brings both back in the picked languages.
 - (void)setActiveCaptionTrack:(MLInnerTubeCaptionTrack *)track source:(NSInteger)source {
     %orig;
-    if (YMDualOwnTrackChange || !IS_ENABLED(DualCaptions) || !YMDualTargetLanguage()) return;
+    if (YMDualOwnTrackChange || !IS_ENABLED(DualCaptions)) return;
     if (track == nil) {
         YMDualSuspended = YES;
         YMDualReset();
-    } else if (YMDualSuspended) {
+    } else {
         YMDualSuspended = NO;
+        YMDualOriginalOff = NO;
         YTPlayerViewController *player = YouModCurrentPlayerViewController;
         if (player) YMDualFetch(player);
     }
@@ -735,8 +1031,9 @@ static void YMDualTick(YTPlayerViewController *player) {
 
 - (void)playbackController:(id)controller didActivateVideo:(id)video withPlaybackData:(id)data {
     %orig;
+    YMDualReset();
+    YMDualSetNativeHidden(self, NO);
     if (IS_ENABLED(DualCaptions)) YMDualFetch(self);
-    else YMDualReset();
 }
 
 - (void)singleVideo:(id)video currentVideoTimeDidChange:(id)time {

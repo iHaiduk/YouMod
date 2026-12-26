@@ -330,8 +330,8 @@
 #define CaptionTrack @"YouModCaptionTrack"
 #define CaptionTrackLangs @"YouModCaptionTrackLangs"
 #define DisablesCaptionTrack @"YouModDisablesCaptionTrack"
-// Dual captions (DualCaptions.x): native captions stay in the original
-// language, a second translated row is drawn by our own overlay.
+// Dual captions (DualCaptions.x): both rows drawn by our own overlay,
+// original at the bottom, translation at the top, shared style.
 #define DualCaptions @"YouModDualCaptions"
 #define DualCaptionLangs @"YouModDualCaptionLangs"
 #define DualCaptionSize @"YouModDualCaptionSize"
@@ -344,6 +344,13 @@
 // Manual drag position of the second row, fractions of the player size
 #define DualCaptionManualX @"YouModDualCaptionManualX"
 #define DualCaptionManualY @"YouModDualCaptionManualY"
+// Manual drag position of the original row, fractions of the player size
+#define DualCaptionOriginalManualX @"YouModDualCaptionOriginalManualX"
+#define DualCaptionOriginalManualY @"YouModDualCaptionOriginalManualY"
+// 0 = regular, 1 = semibold (default), 2 = bold; shared by both rows
+#define DualCaptionWeight @"YouModDualCaptionWeight"
+// Highlight the currently spoken word in both rows (default off)
+#define DualCaptionWordHighlight @"YouModDualCaptionWordHighlight"
 // Keep downloads running while the app is backgrounded (BackgroundDownload.x)
 #define BackgroundDownload @"YouModBackgroundDownload"
 // 0 = compatible MP4/M4A (H.264+AAC, plays immediately, default), 1 = maximum quality MKV/MKA (VP9/AV1+Opus)
