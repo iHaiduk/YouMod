@@ -245,6 +245,7 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
     // Downloading
     NSArray<YMSettingsItem *> *downloadingItems = @[
             YMToggle(YMLOC(@"DOWNLOAD_MANAGER"), YMLOC(@"DOWNLOAD_MANAGER_DESC"), DownloadManager),
+            YMToggle(YMLOC(@"BACKGROUND_DOWNLOAD"), YMLOC(@"BACKGROUND_DOWNLOAD_DESC"), BackgroundDownload),
             [YMTextSegment(YMLOC(@"DOWNLOAD_BUTTON_POSITION"), DownloadButtonPosition, (@[YMLOC(@"UNDER_THE_PLAYER"), YMLOC(@"OVERLAY"), YMLOC(@"BOTH")]), 0) visibleWhenBoolKey:DownloadManager],
             YMToggle(YMLOC(@"ADD_SHORTS_DOWNLOAD"), YMLOC(@"ADD_SHORTS_DOWNLOAD_DESC"), AddDownloadToShorts),
             [YMToggle(YMLOC(@"HIDE_AUTO_DUBBED_DOWNLOADS"), YMLOC(@"HIDE_AUTO_DUBBED_DOWNLOADS_DESC"), HideAutoDubbedDownloads) visibleWhenAnyBoolKey:@[DownloadManager, AddDownloadToShorts]],
@@ -307,6 +308,10 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
             YMTextSegment(YMLOC(@"CAPTION_TRACK"), CaptionTrack, (@[YMLOC(@"DEFAULT"), YMLOC(@"DISABLED"), YMLOC(@"SELECT_MANUALLY")]), 0),
             [YMLanguagePickerRow(YMLOC(@"CAPTION_TRACK_SELECT"), YMLOC(@"CAPTION_TRACK_SELECT_DESC"), CaptionTrackLangs) visibleWhenKey:CaptionTrack equals:2],
             [YMToggle(YMLOC(@"DISABLES_CAPTION_TRACK"), YMLOC(@"DISABLES_CAPTION_TRACK_DESC"), DisablesCaptionTrack) visibleWhenKey:CaptionTrack equals:2],
+            YMToggle(YMLOC(@"DUAL_CAPTIONS"), YMLOC(@"DUAL_CAPTIONS_DESC"), DualCaptions),
+            [YMLanguagePickerRow(YMLOC(@"DUAL_CAPTIONS_LANG"), YMLOC(@"DUAL_CAPTIONS_LANG_DESC"), DualCaptionLangs) visibleWhenBoolKey:DualCaptions],
+            [YMTextSegment(YMLOC(@"DUAL_CAPTIONS_POSITION"), DualCaptionPosition, (@[YMLOC(@"DUAL_CAPTIONS_ABOVE"), YMLOC(@"DUAL_CAPTIONS_TOP")]), 0) visibleWhenBoolKey:DualCaptions],
+            [YMSlider(YMLOC(@"DUAL_CAPTIONS_SIZE"), nil, DualCaptionSize, 12, 28, 1, 17) visibleWhenBoolKey:DualCaptions],
             YMHeader(@""),
             YMToggle(YMLOC(@"NO_AUTO_TRANSLATED_TITLES"), YMLOC(@"NO_AUTO_TRANSLATED_TITLES_DESC"), NoTranslatedTitles),
             YMToggle(YMLOC(@"HOLD_TO_SPEED"), YMLOC(@"HOLD_TO_SPEED_DESC"), HoldToSpeedEnabled),

@@ -330,6 +330,15 @@
 #define CaptionTrack @"YouModCaptionTrack"
 #define CaptionTrackLangs @"YouModCaptionTrackLangs"
 #define DisablesCaptionTrack @"YouModDisablesCaptionTrack"
+// Dual captions (DualCaptions.x): native captions stay in the original
+// language, a second translated row is drawn by our own overlay.
+#define DualCaptions @"YouModDualCaptions"
+#define DualCaptionLangs @"YouModDualCaptionLangs"
+#define DualCaptionSize @"YouModDualCaptionSize"
+// 0 = above the native captions, 1 = top of the player
+#define DualCaptionPosition @"YouModDualCaptionPosition"
+// Keep downloads running while the app is backgrounded (BackgroundDownload.x)
+#define BackgroundDownload @"YouModBackgroundDownload"
 #define DisablesHDR @"YouModDisablesHDR"
 #define AutoSpeedIndex @"YouModAutoSpeedIndex"
 #define ShortsAutoSpeedIndex @"YouModShortsAutoSpeedIndex"

@@ -917,3 +917,14 @@
 "REMOVE_NOTIFY_OPTION_DESC" = "Removes 'Notify me' option from the flyout menu.";
 "REMOVE_CLEARSCREEN_OPTION" = "Removes 'Clear Screen' option";
 "REMOVE_CLEARSCREEN_OPTION_DESC" = "Removes 'Clear Screen' option from the flyout menu.";
+"DUAL_CAPTIONS" = "Dual captions (translated)";
+"DUAL_CAPTIONS_DESC" = "Shows a second, translated caption row over the video while native captions stay in the original language. Regular videos only.";
+"DUAL_CAPTIONS_LANG" = "Translation language";
+"DUAL_CAPTIONS_LANG_DESC" = "Language of the second caption row. Empty uses your device language.";
+"DUAL_CAPTIONS_POSITION" = "Second row position";
+"DUAL_CAPTIONS_ABOVE" = "Above native";
+"DUAL_CAPTIONS_TOP" = "Top";
+"DUAL_CAPTIONS_SIZE" = "Second row text size";
+"BACKGROUND_DOWNLOAD" = "Download in background";
+"BACKGROUND_DOWNLOAD_DESC" = "Keeps downloads running when the app is backgrounded or the screen is locked, and restores the queue after a restart.";
+"DOWNLOAD_QUEUE_RESTORED" = "Download queue restored";
