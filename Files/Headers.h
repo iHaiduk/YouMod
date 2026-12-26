@@ -931,6 +931,8 @@ extern void YMFFmpegMuxTracks(NSURL *videoURL, NSArray<NSURL *> *audioURLs, NSAr
                               void (^completion)(BOOL success, NSString *failure));
 extern NSDictionary *YMFFmpegProbe(NSURL *fileURL);
 extern BOOL YMFFmpegConvertStartupVideo(NSURL *inputURL, NSURL *outputURL, NSString **failureOut);
+// Convert a downloaded mkv/mka (VP9/AV1/Opus) into an AVPlayer-playable mp4/m4a for in-app playback.
+extern BOOL YMFFmpegConvertForPlayback(NSURL *inputURL, NSURL *outputURL, NSString **failureOut);
 extern BOOL YMStartupVideoFileExists(void);
 extern AVPlayer *YMStartupVideoActivePlayer(void);
 extern void YMStartupVideoPresentPicker(UIViewController *presenter);

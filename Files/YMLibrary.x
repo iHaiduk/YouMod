@@ -1924,37 +1924,112 @@ static UIView *YMFindView(UIView *root, Class cls) {
         return;
     }
     NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    [self playLibraryFileAtURL:fileURL row:row];
+}
 
+// Tap = play inside the app. Downloads are often mkv/mka (best-quality
+// VP9/AV1/Opus), which AVPlayer cannot open; those are converted once into a
+// cached mp4/m4a and played with the library player. Sharing stays in the
+// ellipsis menu.
+- (void)playLibraryFileAtURL:(NSURL *)fileURL row:(YMLibraryRow *)row {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
     // The deprecated isPlayable flag reports NO for playable m4a audio, so decide from the
     // tracks the asset exposes: m4a/AAC has an audio track, mka/mkv containers expose none.
     BOOL playable = [asset tracksWithMediaType:AVMediaTypeVideo].count > 0
                  || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
     if (playable) {
-        // Stop everything else that is playing (YouTube's player and any AVPlayer) so it doesn't mix with the opened file.
-        YouModPauseAllPlayers();
-        AVPlayerViewController *playerVC = [AVPlayerViewController new];
-        playerVC.allowsPictureInPicturePlayback = YES;
-        playerVC.entersFullScreenWhenPlaybackBegins = YES;
-        AVPlayer *player = [AVPlayer playerWithURL:fileURL];
-        // Keep video files playing (audio continues) when the app is backgrounded or the screen locks.
-        player.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible;
-        playerVC.player = player;
-        playerVC.delegate = [YMLibraryPlayerPiPDelegate sharedDelegate];
-        ymLibraryPlayerVC = playerVC;
-        ymLibraryPlayer = player;
-        ymLibraryPlayerDetached = NO;
-        ymLibraryPiPActive = NO;
-        YMLibraryInstallBackgroundObservers();
-        YMLibraryActivatePlaybackSession();
-        [self presentViewController:playerVC animated:YES completion:^{
-            // Pausing YouTube's player above can make YouTube release the audio session; take it back.
-            YMLibraryActivatePlaybackSession();
-            [player play];
-        }];
-    } else {
-        YouModShareItem(fileURL, self, nil);
+        [self presentLibraryPlayerForURL:fileURL];
+        return;
     }
+
+    // Cached conversion, keyed by name+size+mtime so a re-download reconverts.
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil];
+    NSString *cacheKey = [NSString stringWithFormat:@"%@-%llu-%lld",
+        fileURL.lastPathComponent.stringByDeletingPathExtension,
+        [attrs[NSFileSize] unsignedLongLongValue],
+        (long long)[attrs[NSFileModificationDate] timeIntervalSince1970]];
+    NSURL *cacheDir = [[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory
+                                                               inDomains:NSUserDomainMask] firstObject]
+                       URLByAppendingPathComponent:@"YouModPlaybackCache" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:cacheDir
+                             withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *convertedURL = [cacheDir URLByAppendingPathComponent:
+        [cacheKey stringByAppendingPathExtension:row.isAudio ? @"m4a" : @"mp4"]];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]) {
+        AVURLAsset *cached = [AVURLAsset URLAssetWithURL:convertedURL options:nil];
+        if ([cached tracksWithMediaType:AVMediaTypeVideo].count > 0
+            || [cached tracksWithMediaType:AVMediaTypeAudio].count > 0) {
+            [self presentLibraryPlayerForURL:convertedURL];
+            return;
+        }
+        [[NSFileManager defaultManager] removeItemAtURL:convertedURL error:nil];
+    }
+
+    UIAlertController *progress = [UIAlertController alertControllerWithTitle:LOC(@"LIBRARY_CONVERTING")
+                                                                        message:nil
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [progress.view addSubview:spinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [spinner.centerXAnchor constraintEqualToAnchor:progress.view.centerXAnchor],
+        [spinner.bottomAnchor constraintEqualToAnchor:progress.view.bottomAnchor constant:-20],
+    ]];
+    [spinner startAnimating];
+    [self presentViewController:progress animated:YES completion:nil];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *failure = nil;
+        BOOL ok = YMFFmpegConvertForPlayback(fileURL, convertedURL, &failure);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [progress dismissViewControllerAnimated:YES completion:^{
+                if (!strongSelf) return;
+                if (ok) {
+                    [strongSelf presentLibraryPlayerForURL:convertedURL];
+                } else {
+                    UIAlertController *alert = [UIAlertController
+                        alertControllerWithTitle:LOC(@"LIBRARY_PLAYBACK_FAILED")
+                                         message:failure
+                                  preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_SHARE")
+                                                               style:UIAlertActionStyleDefault
+                                                             handler:^(__unused UIAlertAction *action) {
+                        YouModShareItem(fileURL, strongSelf, nil);
+                    }]];
+                    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+                                                               style:UIAlertActionStyleCancel handler:nil]];
+                    [strongSelf presentViewController:alert animated:YES completion:nil];
+                }
+            }];
+        });
+    });
+}
+
+- (void)presentLibraryPlayerForURL:(NSURL *)fileURL {
+    // Stop everything else that is playing (YouTube's player and any AVPlayer) so it doesn't mix with the opened file.
+    YouModPauseAllPlayers();
+    AVPlayerViewController *playerVC = [AVPlayerViewController new];
+    playerVC.allowsPictureInPicturePlayback = YES;
+    playerVC.entersFullScreenWhenPlaybackBegins = YES;
+    AVPlayer *player = [AVPlayer playerWithURL:fileURL];
+    // Keep video files playing (audio continues) when the app is backgrounded or the screen locks.
+    player.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible;
+    playerVC.player = player;
+    playerVC.delegate = [YMLibraryPlayerPiPDelegate sharedDelegate];
+    ymLibraryPlayerVC = playerVC;
+    ymLibraryPlayer = player;
+    ymLibraryPlayerDetached = NO;
+    ymLibraryPiPActive = NO;
+    YMLibraryInstallBackgroundObservers();
+    YMLibraryActivatePlaybackSession();
+    [self presentViewController:playerVC animated:YES completion:^{
+        // Pausing YouTube's player above can make YouTube release the audio session; take it back.
+        YMLibraryActivatePlaybackSession();
+        [player play];
+    }];
 }
 
 // Options for a library item, presented as the YouTube-style bottom sheet from the ellipsis button.

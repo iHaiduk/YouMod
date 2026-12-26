@@ -134,6 +134,47 @@ BOOL YMFFmpegConvertStartupVideo(NSURL *inputURL, NSURL *outputURL, NSString **f
     return [YMFFmpegHelpers runSync:arguments failureOut:failureOut];
 }
 
+
+static BOOL YMFFmpegOutputPlayable(NSURL *url) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    return [asset tracksWithMediaType:AVMediaTypeVideo].count > 0
+        || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+}
+
+BOOL YMFFmpegConvertForPlayback(NSURL *inputURL, NSURL *outputURL, NSString **failureOut) {
+    if (!inputURL.isFileURL || !outputURL.isFileURL) {
+        if (failureOut) *failureOut = @"Playback conversion requires local files";
+        return NO;
+    }
+    BOOL audioOnly = [outputURL.pathExtension.lowercaseString isEqualToString:@"m4a"];
+    // Fast path first: copy the video stream into MP4 (VP9/AV1 play on modern
+    // devices), re-encode only audio to AAC. If AVPlayer still exposes no
+    // tracks, fall back to hardware H.264, then to native mpeg4.
+    NSArray<NSArray<NSString *> *> *attempts = audioOnly ? @[
+        @[@"-vn", @"-c:a", @"aac", @"-b:a", @"192k"],
+    ] : @[
+        @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"copy", @"-c:a", @"aac", @"-b:a", @"192k"],
+        @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"h264_videotoolbox", @"-b:v", @"8M", @"-c:a", @"aac", @"-b:a", @"192k"],
+        @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"mpeg4", @"-q:v", @"3", @"-c:a", @"aac", @"-b:a", @"192k"],
+    ];
+    NSString *lastFailure = nil;
+    for (NSArray<NSString *> *codecArgs in attempts) {
+        NSMutableArray<NSString *> *arguments = [@[@"-y", @"-hide_banner", @"-nostdin",
+                                                   @"-i", inputURL.path] mutableCopy];
+        [arguments addObjectsFromArray:codecArgs];
+        [arguments addObjectsFromArray:@[@"-movflags", @"+faststart", outputURL.path]];
+        [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+        NSString *failure = nil;
+        if ([YMFFmpegHelpers runSync:arguments failureOut:&failure] && YMFFmpegOutputPlayable(outputURL)) {
+            return YES;
+        }
+        lastFailure = failure;
+    }
+    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+    if (failureOut) *failureOut = lastFailure ?: @"conversion failed";
+    return NO;
+}
+
 #pragma mark - Language tags
 
 // MP4/Matroska stream language tags are ISO 639-2 (three letters). YouTube gives two-letter codes such as "en" or "pt-BR". Anything unknown becomes "und" rather than a bad tag.
