@@ -86,7 +86,7 @@ static const uint64_t kSABRInitEndSegment   = 4; // last segment index
 static const int kSABRMaxRequestsWithoutProgress = 400;
 // Bail after this many consecutive rounds with no new media (a run of
 // policy-only rounds means the download is genuinely stuck).
-static const int kSABRMaxEmptyRounds = 4;
+static const int kSABRMaxEmptyRounds = 8; // pacing cap needs rounds to grow to the server backoff
 static const int kSABRMaxResyncs = 1;
 
 #pragma mark - Protobuf helpers (base-128 varint; distinct from the UMP varint above)
@@ -261,15 +261,24 @@ static NSData *SABRBuildClientInfo(void) {
     return d;
 }
 
+// ClientAbrState fields the server paces delivery by. Without a bandwidth
+// estimate (23) the server assumes a slow link and drips segments at about
+// playback bitrate; elapsed wall time (36) is what a real player reports.
+static const uint64_t kSABRAbrBandwidthEstimate = 23; // bytes/sec
+static const uint64_t kSABRAbrElapsedWallTimeMs = 36;
+static const uint64_t kSABRBandwidthEstimateBytesPerSec = 25000000;
+
 static NSData *SABRBuildFreshBody(NSData *ustreamerConfig, NSData *poToken, NSData *playbackCookie,
                                   YMSABRFormat *videoFmt, YMSABRFormat *audioFmt, uint64_t resolution,
                                   uint64_t playerTimeMs, NSArray<NSData *> *bufferedRanges, NSArray<NSData *> *selectedFormats,
-                                  NSDictionary<NSNumber *, NSData *> *contexts) {
+                                  NSDictionary<NSNumber *, NSData *> *contexts, uint64_t elapsedMs) {
     resolution = MAX(resolution, 360);
     NSMutableData *state = [NSMutableData data];
     [YMSABRHelpers appendVarintField:state field:16 value:resolution];
     [YMSABRHelpers appendVarintField:state field:21 value:resolution];
     [YMSABRHelpers appendVarintField:state field:22 value:0];
+    [YMSABRHelpers appendVarintField:state field:kSABRAbrBandwidthEstimate value:kSABRBandwidthEstimateBytesPerSec];
+    [YMSABRHelpers appendVarintField:state field:kSABRAbrElapsedWallTimeMs value:elapsedMs];
     [YMSABRHelpers appendVarintField:state field:kSABRAbrStatePlayerTimeMs value:playerTimeMs];
     [YMSABRHelpers appendVarintField:state field:34 value:1];
     SABRAppendFloatField(state, 35, 1.0f);
@@ -312,13 +321,15 @@ static NSData *SABRDropFields(NSData *msg, NSArray<NSNumber *> *drop) {
 static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSData *playbackCookie,
                                    YMSABRFormat *videoFmt, YMSABRFormat *audioFmt, uint64_t resolution,
                                    uint64_t playerTimeMs, NSArray<NSData *> *bufferedRanges, NSArray<NSData *> *selectedFormats,
-                                   NSDictionary<NSNumber *, NSData *> *contexts) {
+                                   NSDictionary<NSNumber *, NSData *> *contexts, uint64_t elapsedMs) {
     NSData *nativeState = SABRBytesField(native, kSABRReqClientAbrState);
     NSData *nativeCtx = SABRBytesField(native, 19);
     if (!nativeState.length || !nativeCtx.length) return nil;
     NSData *state = [YMSABRHelpers setVarintField:nativeState field:16 value:MAX(resolution, 360)];
     state = [YMSABRHelpers setVarintField:state field:kSABRAbrStatePlayerTimeMs value:playerTimeMs];
     state = [YMSABRHelpers setVarintField:state field:40 value:0];   // track mode 0 = audio + video
+    state = [YMSABRHelpers setVarintField:state field:kSABRAbrBandwidthEstimate value:kSABRBandwidthEstimateBytesPerSec];
+    state = [YMSABRHelpers setVarintField:state field:kSABRAbrElapsedWallTimeMs value:elapsedMs];
 
     NSMutableData *ctx = [NSMutableData dataWithData:SABRDropFields(nativeCtx, @[@3, @5])];
     if (playbackCookie.length) [YMSABRHelpers appendBytesField:ctx field:3 bytes:playbackCookie];
@@ -644,14 +655,23 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         [req setValue:v forHTTPHeaderField:k];
     }];
     if (![req valueForHTTPHeaderField:@"Content-Type"]) [req setValue:@"application/x-protobuf" forHTTPHeaderField:@"Content-Type"];
-    NSURLSession *s = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
-    // Download to a file and memory-map it: with parallel rounds, whole
-    // responses as heap NSData copies are what ran the device out of memory.
+    // One reused session: a fresh ephemeral session per round paid a TLS
+    // handshake for every few seconds of media.
+    static NSURLSession *s; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.HTTPMaximumConnectionsPerHost = 1; // SABR session is sequential
+        cfg.HTTPCookieStorage = nil;
+        cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+        cfg.timeoutIntervalForRequest = 60;
+        s = [NSURLSession sessionWithConfiguration:cfg];
+    });
+    // Download to a file and memory-map it: whole responses as heap NSData
+    // copies are what ran the device out of memory.
     [[s downloadTaskWithRequest:req completionHandler:^(NSURL *location, NSURLResponse *resp, NSError *err) {
         NSData *data = location ? [NSData dataWithContentsOfURL:location options:NSDataReadingMappedIfSafe error:nil] : nil;
         completion(data, [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil, err);
         if (location) [[NSFileManager defaultManager] removeItemAtURL:location error:nil];
-        [s finishTasksAndInvalidate];
     }] resume];
 }
 
@@ -661,14 +681,38 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
 + (void)ingestResponse:(NSData *)data tracks:(NSDictionary<NSNumber *, YMSABRTrack *> *)tracks
            redirectURL:(NSString **)redirectURL reload:(BOOL *)reload session:(YMSABRSessionState *)ss {
     NSMutableDictionary<NSNumber *, YMSABRMediaHeader *> *headers = [NSMutableDictionary dictionary]; // headerId -> header
+    // A segment arrives as SEVERAL MEDIA parts under one headerId; they must
+    // be appended. Keeping only the first part per sequence (the parallel
+    // rounds change) truncated every large video segment while small audio
+    // segments survived whole: full sound, ~8s of static picture.
+    NSMutableDictionary<NSString *, NSNumber *> *segmentOwner = [NSMutableDictionary dictionary]; // itag:seq -> headerId accepted in this response
     __block NSString *redirect = nil; __block BOOL sawReload = NO;
+    // Incomplete segments from an earlier response are never claimed in
+    // buffered ranges, so the server resends them whole; drop the stale
+    // partial bytes instead of appending a redelivery onto them.
+    for (NSNumber *itag in tracks) {
+        YMSABRTrack *t = tracks[itag];
+        for (NSNumber *seq in [t.pendingMedia.allKeys copy]) {
+            if (!t.pendingEnds[seq]) {
+                t.pendingBytes -= [(NSData *)t.pendingMedia[seq] length];
+                [t.pendingMedia removeObjectForKey:seq];
+            }
+        }
+        for (NSNumber *seq in [t.pendingEnds.allKeys copy])
+            if (!t.pendingMedia[seq]) [t.pendingEnds removeObjectForKey:seq];
+    }
 
+    // Init segment parts append only within the response that first
+    // delivers them; a redelivered init in a later response is dropped.
+    NSMutableSet<NSNumber *> *initAtStart = [NSMutableSet set];
+    for (NSNumber *itag in tracks) if (tracks[itag].initWritten) [initAtStart addObject:itag];
     // Reset each track's per-round window; it's rebuilt from the real headers below.
     for (NSNumber *itag in tracks) {
         YMSABRTrack *t = tracks[itag];
         t.roundHasMedia = NO; t.roundStartMs = 0; t.roundDurationMs = 0; t.roundFirstSeq = 0; t.roundLastSeq = 0;
     }
 
+    if (ss) { ss.backoffMs = 0; ss.protectionStatus = 0; } // policy is per-response
     [YMSABRHelpers parseUMP:data handler:^(uint64_t type, const uint8_t *payload, NSUInteger size) {
         if (type == SABRPartMediaHeader) {
             YMSABRMediaHeader *h = [YMSABRHelpers decodeMediaHeader:payload size:size];
@@ -680,23 +724,35 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             YMSABRTrack *track = h ? tracks[@(h.itag)] : nil;
             if (!track) return; // media for a format we're not collecting
             if (h.isInit) {
-                if (!track.initWritten) { [track.handle writeData:[NSData dataWithBytes:payload + hc length:size - hc]]; track.bytesWritten += size - hc; track.initWritten = YES; }
+                if (!track.initComplete && ![initAtStart containsObject:@(h.itag)]) {
+                    [track.handle writeData:[NSData dataWithBytes:payload + hc length:size - hc]];
+                    track.bytesWritten += size - hc;
+                    track.initWritten = YES;
+                }
                 return;
             }
-            // Parallel rounds deliver segments out of order and duplicated:
-            // buffer by sequence, flush only the contiguous run.
-            if (h.sequence <= track.lastSequence) return;
+            if (h.sequence <= track.lastSequence) return; // already flushed duplicate
             if (!track.pendingMedia) track.pendingMedia = [NSMutableDictionary dictionary];
             if (!track.pendingEnds) track.pendingEnds = [NSMutableDictionary dictionary];
-            if (!track.pendingMedia[@(h.sequence)]) {
-                NSData *segment = [NSData dataWithBytes:payload + hc length:size - hc];
+            if (track.pendingEnds[@(h.sequence)]) return; // complete segment redelivered
+            NSString *ownerKey = [NSString stringWithFormat:@"%llu:%llu", h.itag, h.sequence];
+            NSNumber *owner = segmentOwner[ownerKey];
+            if (owner && owner.unsignedLongLongValue != hid) return; // duplicate under another headerId
+            segmentOwner[ownerKey] = @(hid);
+            NSMutableData *segment = track.pendingMedia[@(h.sequence)];
+            if (!segment) {
+                segment = [NSMutableData data];
                 track.pendingMedia[@(h.sequence)] = segment;
-                track.pendingBytes += segment.length;
             }
+            [segment appendBytes:payload + hc length:size - hc]; // continuation parts append
+            track.pendingBytes += size - hc;
         } else if (type == SABRPartMediaEnd && size > 0) {
-            YMSABRMediaHeader *h = headers[@(payload[0])];
+            uint64_t endHid = 0;
+            if (![YMSABRHelpers readUMPVarint:payload length:size position:0 out:&endHid]) return;
+            YMSABRMediaHeader *h = headers[@(endHid)];
             YMSABRTrack *track = h ? tracks[@(h.itag)] : nil;
-            if (!track || h.isInit) return;
+            if (!track) return;
+            if (h.isInit) { track.initComplete = YES; return; }
             if (h.sequence <= track.lastSequence) return; // duplicate segment: don't double-count
             if (!track.firstSequence) { track.firstSequence = h.sequence; track.firstStartMs = h.startMs; }
             if (!track.pendingMedia) track.pendingMedia = [NSMutableDictionary dictionary];
@@ -708,6 +764,17 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                 NSData *segment = track.pendingMedia[@(next)];
                 YMSABRMediaHeader *end = track.pendingEnds[@(next)];
                 if (!segment || !end) break;
+                if (end.contentLength && segment.length != end.contentLength) {
+                    // Truncated segment (parts lost): drop it unclaimed so
+                    // the next round asks the server to resend it whole.
+                    [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                        @"SABR segment truncated itag=%llu seq=%llu bytes=%lu expected=%llu, will re-request",
+                        track.format.itag, next, (unsigned long)segment.length, end.contentLength]];
+                    track.pendingBytes -= segment.length;
+                    [track.pendingMedia removeObjectForKey:@(next)];
+                    [track.pendingEnds removeObjectForKey:@(next)];
+                    break;
+                }
                 [track.handle writeData:segment];
                 track.bytesWritten += segment.length;
                 track.pendingBytes -= segment.length;
@@ -763,9 +830,25 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
 // downloaded duration reaches the total (backup check).
 + (BOOL)trackDone:(YMSABRTrack *)track {
     if (!track.endSegment && !track.endTimeMs) return NO;        // no markers yet → not done
-    if (track.endSegment && track.lastSequence >= track.endSegment) return YES;
-    if (track.endTimeMs && track.downloadedMs + 500 >= track.endTimeMs) return YES;
-    return NO;
+    // Segment count is authoritative when known: duration alone once marked
+    // a truncated video track complete while audio kept downloading.
+    if (track.endSegment) {
+        if (track.lastSequence < track.endSegment) return NO;
+        for (NSNumber *seq in track.pendingMedia)
+            if (seq.unsignedLongLongValue <= track.endSegment) return NO;
+        return YES;
+    }
+    return track.endTimeMs && track.downloadedMs + 500 >= track.endTimeMs;
+}
+
+// Bytes actually on disk vs the format's declared size. A complete sequence
+// with far fewer bytes means segment parts were lost; that state must not
+// be reported as a successful download or resumed as if whole.
++ (BOOL)trackBytesPlausible:(YMSABRTrack *)track {
+    if (!track.expectedBytes) return YES;
+    unsigned long long tolerance = MAX(track.expectedBytes / 50, 65536ULL);
+    return track.bytesWritten + tolerance >= track.expectedBytes
+        && track.bytesWritten <= track.expectedBytes + tolerance;
 }
 
 // Partial downloads survive errors, app kills and expired signed URLs:
@@ -785,11 +868,12 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
     return videoID.length ? [NSString stringWithFormat:@"%@_%llu_%llu", videoID, videoItag, audioItag] : nil;
 }
 
-+ (void)savePartialState:(NSString *)key tracks:(NSArray<YMSABRTrack *> *)tracks {
++ (void)savePartialState:(NSString *)key tracks:(NSArray<YMSABRTrack *> *)tracks force:(BOOL)force {
     if (!key.length) return;
     NSMutableArray *entries = [NSMutableArray array];
     for (YMSABRTrack *t in tracks) {
-        [t.handle synchronizeFile];
+        if (t.invalid) continue; // discarded track must not be resurrected in state
+        if (force) @try { [t.handle synchronizeFile]; } @catch (id ex) {} // fsync every round throttled the loop; handle may already be closed at finish
         [entries addObject:@{
             @"itag": @(t.format.itag), @"file": t.fileURL.lastPathComponent ?: @"",
             @"lastSequence": @(t.lastSequence), @"firstSequence": @(t.firstSequence),
@@ -816,6 +900,25 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
     [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
 }
 
+// Drop one track's partial (file + state entry) so a retry re-downloads it
+// from scratch while the other track resumes. Used when a track claims to
+// be complete but its bytes prove segment parts were lost.
++ (void)clearPartialTrack:(NSString *)key itag:(uint64_t)itag {
+    if (!key.length) return;
+    NSURL *url = [[self partialDirectory] URLByAppendingPathComponent:[key stringByAppendingPathExtension:@"plist"]];
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSDictionary *entry in [NSArray arrayWithContentsOfURL:url]) {
+        if ([entry[@"itag"] unsignedLongLongValue] == itag) {
+            NSString *file = entry[@"file"];
+            if ([file isKindOfClass:[NSString class]] && file.length)
+                [[NSFileManager defaultManager] removeItemAtURL:
+                    [[self partialDirectory] URLByAppendingPathComponent:file] error:nil];
+        } else [kept addObject:entry];
+    }
+    if (kept.count) [kept writeToURL:url atomically:YES];
+    else [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+}
+
 // Reopens a saved partial track for appending when the file on disk still
 // matches the saved byte count; otherwise returns nil (fresh start).
 + (YMSABRTrack *)restorePartialTrack:(YMSABRFormat *)fmt key:(NSString *)key {
@@ -828,10 +931,13 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         NSURL *fileURL = [[self partialDirectory] URLByAppendingPathComponent:file];
         unsigned long long size = [[[NSFileManager defaultManager]
             attributesOfItemAtPath:fileURL.path error:nil][NSFileSize] unsignedLongLongValue];
-        if (size == 0 || size != [entry[@"bytesWritten"] unsignedLongLongValue]) return nil;
+        unsigned long long recorded = [entry[@"bytesWritten"] unsignedLongLongValue];
+        if (size == 0 || size < recorded) return nil;
         NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:fileURL.path];
         if (!handle) return nil;
+        if (size > recorded) [handle truncateFileAtOffset:recorded]; // unrecorded tail from a kill
         [handle seekToEndOfFile];
+        size = recorded;
         YMSABRTrack *t = [YMSABRTrack new];
         t.format = fmt; t.fileURL = fileURL; t.handle = handle;
         t.lastSequence = [entry[@"lastSequence"] unsignedLongLongValue];
@@ -842,6 +948,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         t.endTimeMs = [entry[@"endTimeMs"] unsignedLongLongValue];
         t.bytesWritten = size;
         t.initWritten = [entry[@"initWritten"] boolValue];
+        t.initComplete = t.initWritten; // state is saved between rounds
         return t;
     }
     return nil;
@@ -893,6 +1000,8 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             videoFmt = wantVideo ? SABRFormatFromStream(vs) : nil;
             audioFmt = SABRFormatFromStream(as);
             resolution = vs ? (uint64_t)MAX([vs height], 0) : 0;
+            if (vs) videoFmt.expectedBytes = (unsigned long long)MAX([vs contentLength], 0);
+            if (as) audioFmt.expectedBytes = (unsigned long long)MAX([as contentLength], 0);
         } else {
             if (!gCapURL || !capBody.length) { failEarly(@"No request captured yet — play the video for a few seconds first."); return; }
             videoFmt = wantVideo ? [YMSABRHelpers resolveFormat:capBody itag:videoItag wantXtags:nil] : nil;
@@ -916,6 +1025,8 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                ?: [YMSABRHelpers makeTrack:videoFmt extension:@"mp4" key:partialKey]) : nil;
         YMSABRTrack *audioTrack = [YMSABRHelpers restorePartialTrack:audioFmt key:partialKey]
             ?: [YMSABRHelpers makeTrack:audioFmt extension:@"m4a" key:partialKey];
+        if (videoTrack) videoTrack.expectedBytes = videoFmt.expectedBytes;
+        audioTrack.expectedBytes = audioFmt.expectedBytes;
         BOOL resumed = videoTrack.lastSequence > 0 || audioTrack.lastSequence > 0;
         if (resumed)
             [YMPlayerResolver appendLog:[NSString stringWithFormat:
@@ -939,27 +1050,28 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
         // Recursive loop across async callbacks: hold the block in a heap box and
         // recurse through it (a direct capture is an ARC retain-cycle error);
         // `finish` empties the box to free the loop.
-        // Parallel rounds: up to DownloadStreams concurrent POSTs, each
-        // aimed a round-duration ahead of the contiguous downloaded total.
-        // Segments are deduped/reordered on ingest; errors halve the
-        // parallelism instead of failing the download. One active queue
-        // job at a time, so this is also the global stream limit.
-        NSInteger streamsIndex = INTFORVAL(DownloadStreams);   // picker index: 1/4/8/16
-        __block NSInteger streams = streamsIndex == 0 ? 1 : streamsIndex == 1 ? 4 : streamsIndex == 3 ? 16 : 8;
+        // SABR is a stateful sequential session (playback cookie and
+        // contexts update every response), like yt-dlp's SABR downloader:
+        // parallel rounds share one session, the server answers duplicates
+        // or policy-only rounds, and the download stalls or truncates.
+        // Concurrent fragments in yt-dlp apply to direct/HLS formats, not
+        // to a SABR session, so rounds stay sequential regardless of the
+        // old streams setting.
         __block NSInteger inFlight = 0;
-        __block uint64_t lastRoundMs = 10000;
         __block int consecutiveErrors = 0;
+        __block int protectionStalls = 0;
+        __block uint64_t backoffCapMs = 250; // adaptive pacing cap, grows on empty rounds
+        __block NSTimeInterval lastStateSave = 0;
+        NSDate *downloadStarted = [NSDate date];
+        unsigned long long bytesAtStart = videoTrack.bytesWritten + audioTrack.bytesWritten;
+        [YMPlayerResolver appendLog:[NSString stringWithFormat:
+            @"download start %@ mode=SABR sequential videoItag=%llu audioItag=%llu resumed=%d",
+            videoID ?: @"?", videoItag, audioItag, resumed]];
         NSMutableArray *box = [NSMutableArray arrayWithObject:[NSNull null]];
         void (^callRound)(void) = ^{
             id r = box.firstObject;
             if (!r || r == [NSNull null] || finished) return;
-            unsigned long long pending = 0;
-            for (YMSABRTrack *t in trackList) pending += t.pendingBytes;
-            // Bound out-of-order segment memory: pause launching while
-            // more than ~32 MB is waiting for a gap to fill.
-            while (inFlight < streams && !gSABRCancel && (inFlight == 0 || pending < 32 * 1024 * 1024))
-                ((void (^)(uint64_t))r)((uint64_t)inFlight * lastRoundMs);
-            if (gSABRCancel && inFlight == 0) ((void (^)(uint64_t))r)(0);
+            if (inFlight == 0) ((void (^)(uint64_t))r)(0);
         };
         void (^finish)(NSString *) = ^(NSString *err) {
             if (finished) return;   // idempotent: never double-close / double-complete
@@ -973,7 +1085,27 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     for (YMSABRTrack *t in trackList) [[NSFileManager defaultManager] removeItemAtURL:t.fileURL error:nil];
             } else if (err) {
                 // Network/server failure: keep segments + state for resume.
-                [YMSABRHelpers savePartialState:partialKey tracks:trackList];
+                [YMSABRHelpers savePartialState:partialKey tracks:trackList force:YES];
+                for (YMSABRTrack *t in trackList)
+                    if (t.invalid) [[NSFileManager defaultManager] removeItemAtURL:t.fileURL error:nil];
+            } else {
+                // Final state must match the files exactly, or a mux retry
+                // after an app kill re-downloads instead of resuming.
+                [YMSABRHelpers savePartialState:partialKey tracks:trackList force:YES];
+            }
+            {
+                unsigned long long total = 0;
+                for (YMSABRTrack *t in trackList) total += t.bytesWritten;
+                NSTimeInterval elapsed = MAX(-[downloadStarted timeIntervalSinceNow], 0.001);
+                [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                    @"download %@ %@ bytes=%llu avg=%.0f KB/s video seq=%llu/%llu %llums/%llums audio seq=%llu/%llu %llums/%llums%@",
+                    err ? @"failed" : @"done", videoID ?: @"?", total,
+                    (double)(total - bytesAtStart) / elapsed / 1024.0,
+                    videoTrack.lastSequence, videoTrack.endSegment,
+                    videoTrack.downloadedMs, videoTrack.endTimeMs,
+                    audioTrack.lastSequence, audioTrack.endSegment,
+                    audioTrack.downloadedMs, audioTrack.endTimeMs,
+                    err ? [NSString stringWithFormat:@" error=%@", err] : @""]];
             }
             // Success keeps the state too: if the mux then fails, a retry
             // finds complete tracks and goes straight back to muxing. The
@@ -996,7 +1128,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     ss.cookie = nil; [ss.contexts removeAllObjects];
                     ss.protectionStatus = 0; ss.backoffMs = 0;
                     poToken = [YMPlayerResolver poTokenForVideoID:videoID] ?: poToken;
-                    rnBase = requestCount; emptyRounds = 0;
+                    rnBase = requestCount; emptyRounds = 0; consecutiveErrors = 0;
                     callRound();
                 });
             }];
@@ -1009,7 +1141,6 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             if (++requestsWithoutProgress > kSABRMaxRequestsWithoutProgress) {
                 // Session refresh + resume from current seq, not a dead fail.
                 requestsWithoutProgress = 0;
-                if (streams > 1) streams = MAX(streams / 2, 1);
                 if (!resync(@"request cap without progress")) finish(@"Request limit reached without progress; Retry continues from where it stopped");
                 return;
             }
@@ -1032,13 +1163,14 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             }
             // Drive player_time off the main track's real downloaded total (video
             // when present, else audio) so the playhead pulls segments forward.
-            uint64_t driveTime = mainTrack.downloadedMs + driveOffsetMs;
+            uint64_t driveTime = mainTrack.downloadedMs;
+            uint64_t elapsedMs = (uint64_t)(-[downloadStarted timeIntervalSinceNow] * 1000.0);
             NSData *body; NSURL *url;
             if (fresh) {
                 body = pinned
-                    ? SABRBuildNativeBody(capBody, sessionConfig, ss.cookie, videoFmt, audioFmt, resolution, driveTime, buffered, selected, ss.contexts)
+                    ? SABRBuildNativeBody(capBody, sessionConfig, ss.cookie, videoFmt, audioFmt, resolution, driveTime, buffered, selected, ss.contexts, elapsedMs)
                     : nil;
-                if (!body) body = SABRBuildFreshBody(sessionConfig, poToken, ss.cookie, videoFmt, audioFmt, resolution, driveTime, buffered, selected, ss.contexts);
+                if (!body) body = SABRBuildFreshBody(sessionConfig, poToken, ss.cookie, videoFmt, audioFmt, resolution, driveTime, buffered, selected, ss.contexts, elapsedMs);
                 url = SABRURLWithRequestNumber(sessionURL, requestCount - 1 - rnBase);
             } else {
                 body = [YMSABRHelpers buildRequestBody:capBody videoFmt:videoFmt audioFmt:audioFmt playerTimeMs:driveTime bufferedRanges:buffered selectedFormats:selected];
@@ -1054,10 +1186,18 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                         NSString *why = err || !http
                             ? [NSString stringWithFormat:@"network error: %@", err.localizedDescription ?: @"no response"]
                             : [NSString stringWithFormat:@"HTTP %ld (%lu bytes)", (long)http.statusCode, (unsigned long)data.length];
+                        // 403/429: stop the job instead of retrying into a
+                        // rate limit; partials are kept for a later retry.
+                        if (http && http.statusCode == 403 && resync(@"HTTP 403")) return;
+                        if (http && (http.statusCode == 403 || http.statusCode == 429)) {
+                            [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                                @"download stopped HTTP %ld (rate/auth limit), partials kept", (long)http.statusCode]];
+                            finish([NSString stringWithFormat:@"HTTP %ld — stopped to respect the limit; Retry later continues from where it stopped", (long)http.statusCode]);
+                            return;
+                        }
                         consecutiveErrors++;
-                        if (streams > 1) streams = MAX(streams / 2, 1);
-                        if (inFlight > 0 || consecutiveErrors < 4) {
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)MIN(consecutiveErrors, 4) * NSEC_PER_SEC),
+                        if (consecutiveErrors < 4) {
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 << consecutiveErrors) * NSEC_PER_SEC),
                                            [YMSABRHelpers queue], ^{ callRound(); });
                             return;
                         }
@@ -1090,7 +1230,10 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     }
                     if (redirect.length) { if (fresh) sessionURL = redirect; else currentURL = [NSURL URLWithString:redirect] ?: currentURL; }
 
-                    [YMSABRHelpers savePartialState:partialKey tracks:trackList];
+                    if ([NSDate timeIntervalSinceReferenceDate] - lastStateSave > 2.0) {
+                        lastStateSave = [NSDate timeIntervalSinceReferenceDate];
+                        [YMSABRHelpers savePartialState:partialKey tracks:trackList force:NO];
+                    }
                     BOOL allDone = YES; float fracSum = 0; unsigned long long bytesTotal = 0;
                     for (YMSABRTrack *t in trackList) {
                         t.complete = [YMSABRHelpers trackDone:t];
@@ -1100,7 +1243,29 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                     }
                     BOOL isAudio = (videoTrack != nil && videoTrack.complete && audioTrack != nil && !audioTrack.complete);
                     if (progress) progress(fracSum / (float)trackList.count, bytesTotal, isAudio);
-                    if (allDone) { finish(nil); return; }
+                    if (allDone) {
+                        // Never report success for a truncated track: a
+                        // complete sequence with far fewer bytes than the
+                        // format declares means segment parts were lost.
+                        for (YMSABRTrack *t in trackList) {
+                            if (![YMSABRHelpers trackBytesPlausible:t]) {
+                                [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                                    @"download invalid itag=%llu bytes=%llu expected=%llu seq=%llu/%llu; partial discarded, retry re-downloads this track",
+                                    t.format.itag, t.bytesWritten, t.expectedBytes, t.lastSequence, t.endSegment]];
+                                t.invalid = YES; // finish drops its file, state excludes it
+                                finish(@"Downloaded track was incomplete; Retry downloads it again");
+                                return;
+                            }
+                        }
+                        if (videoTrack && audioTrack && videoTrack.endTimeMs && audioTrack.endTimeMs) {
+                            int64_t diff = (int64_t)videoTrack.downloadedMs - (int64_t)audioTrack.downloadedMs;
+                            if (llabs(diff) > 3000)
+                                [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                                    @"download duration mismatch video=%llums audio=%llums", videoTrack.downloadedMs, audioTrack.downloadedMs]];
+                        }
+                        finish(nil);
+                        return;
+                    }
                     // Stall guard keys off SEQUENCE advancement, not bytes (a
                     // stuck request still returns the same segment). Bail after
                     // several consecutive rounds where no incomplete track advanced.
@@ -1109,17 +1274,31 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                         if (!t.complete && t.lastSequence > beforeSeq[@(t.format.itag)].unsignedLongLongValue) advanced = YES;
                     // Attestation / stream-protection failure: status 3+ is always fatal,
                     // status 2 with nothing delivered means the stream is being withheld.
-                    if (fresh && (ss.protectionStatus >= 3 || (ss.protectionStatus == 2 && !advanced))) {
-                        fail([NSString stringWithFormat:@"YouTube requires stream authorization (status %llu)", ss.protectionStatus]); return;
-                    }
+                    // Stream protection: status 2 is often transient
+                    // attestation; only consecutive no-media rounds bail.
+                    if (fresh && ss.protectionStatus >= 2 && !advanced) {
+                        if (++protectionStalls >= 3) {
+                            fail([NSString stringWithFormat:@"YouTube requires stream authorization (status %llu)", ss.protectionStatus]); return;
+                        }
+                    } else protectionStalls = 0;
                     emptyRounds = advanced ? 0 : (emptyRounds + 1);
-                    if (advanced) requestsWithoutProgress = 0;
                     if (advanced) {
+                        requestsWithoutProgress = 0;
                         resyncs = 0;
-                        if (mainTrack.roundDurationMs > 0) lastRoundMs = mainTrack.roundDurationMs;
+                        if (backoffCapMs > 250) backoffCapMs = MAX(backoffCapMs / 2, 250);
+                    } else if (backoffCapMs < 5000) {
+                        // Empty round: we asked sooner than the server
+                        // wanted; pace closer to its requested backoff.
+                        backoffCapMs = MIN(backoffCapMs * 2, 5000);
+                        [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                            @"SABR empty round, pacing cap now %llums (server backoff %llums)", backoffCapMs, ss.backoffMs]];
                     }
-                    if (emptyRounds >= kSABRMaxEmptyRounds && inFlight == 0) { fail(@"No forward progress for several rounds! (If on A17 or below, get YTUHD and enable VP9/AV1!)"); return; }
-                    uint64_t backoff = fresh ? MIN(ss.backoffMs, 5000) : 0;
+                    if (emptyRounds >= kSABRMaxEmptyRounds) { fail(@"No forward progress for several rounds! (If on A17 or below, get YTUHD and enable VP9/AV1!)"); return; }
+                    // NextRequestPolicy backoff paces delivery to playback
+                    // bitrate when honored in full (the 150-200 KB/s cap).
+                    // Cap it adaptively: sequential requests only, and empty
+                    // rounds above raise the cap back toward the server value.
+                    uint64_t backoff = fresh ? MIN(ss.backoffMs, backoffCapMs) : 0;
                     if (backoff) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(backoff * NSEC_PER_MSEC)), [YMSABRHelpers queue], ^{ callRound(); });
                     else callRound();
                 });
@@ -1140,8 +1319,21 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                 ? MIN(1.0f, (float)mainTrack.downloadedMs / (float)mainTrack.endTimeMs) : 0;
             progress(frac, heldBytes, NO);
         }
-        if (alreadyDone) finish(nil);
-        else callRound();
+        if (alreadyDone) {
+            // A resumed state from an older build can claim completeness
+            // with truncated bytes; validate before going straight to mux.
+            for (YMSABRTrack *t in trackList) {
+                if (![YMSABRHelpers trackBytesPlausible:t]) {
+                    [YMPlayerResolver appendLog:[NSString stringWithFormat:
+                        @"download invalid resumed itag=%llu bytes=%llu expected=%llu; partial discarded, retry re-downloads this track",
+                        t.format.itag, t.bytesWritten, t.expectedBytes]];
+                    t.invalid = YES;
+                    finish(@"Downloaded track was incomplete; Retry downloads it again");
+                    return;
+                }
+            }
+            finish(nil);
+        } else callRound();
     });
 }
 
@@ -1204,7 +1396,11 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             NSString *base = file.lastPathComponent.stringByDeletingPathExtension;
             NSRange sep = [base rangeOfString:@"_" options:NSBackwardsSearch];
             if (sep.location == NSNotFound) continue;
-            [YMSABRHelpers clearPartialState:[base substringToIndex:sep.location] deleteFiles:NO];
+            NSString *key = [base substringToIndex:sep.location];
+            uint64_t itag = [[base substringFromIndex:sep.location + 1] longLongValue];
+            // Only this track's entry: the other track's resume state stays.
+            if (itag) [YMSABRHelpers clearPartialTrack:key itag:itag];
+            else [YMSABRHelpers clearPartialState:key deleteFiles:NO];
         }
     });
 }

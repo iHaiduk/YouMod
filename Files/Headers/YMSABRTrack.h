@@ -21,10 +21,14 @@
 @property (nonatomic, assign) uint64_t endSegment;     // from FORMAT_INIT (0 = unknown)
 @property (nonatomic, assign) uint64_t endTimeMs;      // from FORMAT_INIT (0 = unknown)
 @property (nonatomic, assign) BOOL initWritten;
+@property (nonatomic, assign) BOOL initComplete; // MEDIA_END for the init segment seen
+@property (nonatomic, assign) unsigned long long expectedBytes;
 @property (nonatomic, assign) BOOL complete;
+@property (nonatomic, assign) BOOL invalid; // bytes prove truncation; discard on finish
 @property (nonatomic, assign) unsigned long long bytesWritten;
-// Out-of-order segments from parallel rounds, flushed contiguously.
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *pendingMedia;
+// Segments buffered until contiguous; values are NSMutableData because a
+// segment arrives as several MEDIA parts that must be appended.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableData *> *pendingMedia;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id> *pendingEnds;
 @property (nonatomic, assign) unsigned long long pendingBytes;
 @end

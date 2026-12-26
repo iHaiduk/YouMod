@@ -6,4 +6,5 @@
 @property (nonatomic, assign) uint64_t lastModified;
 @property (nonatomic, strong) NSData *xtags;   // may be empty; always emitted (matches the real client)
 @property (nonatomic, assign) BOOL found;
+@property (nonatomic, assign) unsigned long long expectedBytes; // declared contentLength, 0 = unknown
 @end

@@ -355,6 +355,30 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
             success = NO;
             failure = LOC(@"DOWNLOAD_FAILED");
         }
+        // A muxed file whose video track is seconds long under a full-length
+        // audio track is a broken download, not a success (lost segment
+        // parts once produced exactly that). MKV may not parse via
+        // AVURLAsset; then this check is skipped, SABR byte validation
+        // already ran before the mux.
+        BOOL videoTruncated = NO;
+        if (success && video) {
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:output options:nil];
+            AVAssetTrack *videoTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+            AVAssetTrack *audioTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+            if (videoTrack && audioTrack) {
+                double videoSeconds = CMTimeGetSeconds(videoTrack.timeRange.duration);
+                double audioSeconds = CMTimeGetSeconds(audioTrack.timeRange.duration);
+                // Only a gross truncation counts: legitimate outros/dubs
+                // differ by seconds, a lost-segment video by most of it.
+                if (audioSeconds > 10 && videoSeconds == videoSeconds && videoSeconds > 0
+                    && videoSeconds < audioSeconds - 10.0 && videoSeconds < audioSeconds * 0.9) {
+                    videoTruncated = YES;
+                    success = NO;
+                    failure = LOC(@"DOWNLOAD_FAILED");
+                    YMDownloadLog("mux rejected: video %.1fs vs audio %.1fs", videoSeconds, audioSeconds);
+                }
+            }
+        }
         if (success) {
             [YMSABR clearPartialsForTrackFiles:temporaries];
             for (NSURL *url in temporaries) {
@@ -370,6 +394,15 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
                 if (output) YouModHandlePostDownloadFile(output, video != nil, destination, presenter);
             });
             YMDownloadNotifyFinished(YES, nil);
+        } else if (videoTruncated) {
+            // The video track file itself is short: discard it and its
+            // resume state so Retry re-downloads video; audio is kept.
+            [[NSFileManager defaultManager] removeItemAtURL:output error:nil];
+            if (videoURL) {
+                [YMSABR clearPartialsForTrackFiles:@[videoURL]];
+                [[NSFileManager defaultManager] removeItemAtURL:videoURL error:nil];
+            }
+            [YMDownloadHelpers failWithMessage:(failure ?: LOC(@"DOWNLOAD_FAILED")) temporaries:@[]];
         } else {
             // Keep the downloaded tracks: retry resumes at the mux.
             [YMDownloadHelpers failWithMessage:(failure ?: LOC(@"DOWNLOAD_FAILED")) temporaries:@[]];
