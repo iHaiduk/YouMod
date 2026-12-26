@@ -2647,7 +2647,12 @@ static UIView *YMFindView(UIView *root, Class cls) {
 
 - (NSString *)downloadStatusTextForJob:(NSDictionary *)job paused:(BOOL)paused {
     NSInteger state = [job[@"state"] integerValue];
-    if (state == 0) return [YMLibraryHelpers localizedText:paused ? @"QUEUE_PAUSED" : @"QUEUE_WAITING" fallback:paused ? @"Paused" : @"Waiting"];
+    if (state == 0) {
+        if (paused) return [YMLibraryHelpers localizedText:@"QUEUE_PAUSED" fallback:@"Paused"];
+        if ([job[@"waitingForWiFi"] boolValue])
+            return [YMLibraryHelpers localizedText:@"QUEUE_WAITING_WIFI" fallback:@"Waiting for Wi-Fi"];
+        return [YMLibraryHelpers localizedText:@"QUEUE_WAITING" fallback:@"Waiting"];
+    }
     if (state == 3) {
         NSString *failed = [YMLibraryHelpers localizedText:@"QUEUE_FAILED" fallback:@"Failed"];
         NSString *error = job[@"error"];
@@ -2772,7 +2777,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
     if (finishedSomething) [self reload];
 
     NSMutableString *signature = [NSMutableString stringWithFormat:@"%d|", paused];
-    for (NSDictionary *job in active) [signature appendFormat:@"%@:%@;", job[@"videoID"], job[@"state"]];
+    for (NSDictionary *job in active) [signature appendFormat:@"%@:%@:%d;", job[@"videoID"], job[@"state"], [job[@"waitingForWiFi"] boolValue]];
     if ([signature isEqualToString:self.downloadsSignature]) {
         for (NSDictionary *job in active) [self updateDownloadRow:job paused:paused];
         return;

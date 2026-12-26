@@ -343,6 +343,8 @@
 #define BackgroundDownload @"YouModBackgroundDownload"
 // 0 = compatible MP4/M4A (H.264+AAC, plays immediately, default), 1 = maximum quality MKV/MKA (VP9/AV1+Opus)
 #define DownloadFormatMode @"YouModDownloadFormatMode"
+// Queued downloads wait for Wi-Fi (a running download is not interrupted)
+#define DownloadWiFiOnly @"YouModDownloadWiFiOnly"
 #define DisablesHDR @"YouModDisablesHDR"
 #define AutoSpeedIndex @"YouModAutoSpeedIndex"
 #define ShortsAutoSpeedIndex @"YouModShortsAutoSpeedIndex"
@@ -1011,6 +1013,10 @@ extern NSString *YMDownloadStorageSummary(void);
 extern void YMDownloadQueueMoveNext(NSString *videoID);
 // Failed/cancelled job: shows the error with explicit Retry / Copy log actions.
 extern void YMDownloadQueuePresentFailure(NSString *videoID, UIViewController *presenter);
+// Wi-Fi-only is on and there is no Wi-Fi right now: queued jobs wait.
+extern BOOL YMDownloadQueueWaitingForWiFi(void);
+// Manual override: start this queued job even without Wi-Fi.
+extern void YMDownloadQueueDownloadNow(NSString *videoID);
 extern NSUInteger YMPlayQueueCount(void);
 extern void YMPlayQueuePresent(UIViewController *presenter);
 

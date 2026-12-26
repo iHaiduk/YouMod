@@ -86,6 +86,7 @@ typedef NS_ENUM(NSInteger, YMQueueState) { YMQueueStateQueued, YMQueueStateRunni
 @property (nonatomic, assign) float progress;
 @property (nonatomic, assign) int autoRetries;          // automatic restarts used after a failed download
 @property (nonatomic, copy) NSString *stage;            // "Preparing…" / "Downloading"
+@property (nonatomic, assign) BOOL wifiBypass;   // user tapped "Download now" while waiting for Wi-Fi
 @end
 @implementation YMQueueJob @end
 
@@ -149,12 +150,16 @@ static NSURL *YMBestThumbnail(id playerData) {
 @property (nonatomic, strong, readonly) NSMutableArray<YMQueueJob *> *jobs;
 @property (nonatomic, assign) BOOL paused;
 @property (nonatomic, strong) YMQueueJob *running;
+@property (nonatomic, assign) BOOL wifiPollScheduled;
+@property (nonatomic, assign) BOOL lastWaitingForWiFi;
 + (instancetype)shared;
 - (BOOL)isPending:(NSString *)videoID;
 - (void)addJob:(YMQueueJob *)job;
 - (void)removeJob:(YMQueueJob *)job;
 - (void)retryJob:(YMQueueJob *)job;
 - (void)moveQueuedJob:(YMQueueJob *)job toQueuedIndex:(NSUInteger)index;
+- (BOOL)waitingForWiFi;
+- (void)downloadNowJob:(YMQueueJob *)job;
 - (void)clearFinished;
 - (void)setPaused:(BOOL)paused;
 @end
@@ -166,7 +171,10 @@ static NSURL *YMBestThumbnail(id playerData) {
     dispatch_once(&once, ^{
         m = [YMDownloadQueueManager new];
         m->_jobs = [NSMutableArray array];
+        [YouModNetworkMonitor startMonitoring];
         [m restorePersistedJobs];
+        m.lastWaitingForWiFi = [m waitingForWiFi];
+        [m scheduleWiFiPollIfNeeded];
     });
     return m;
 }
@@ -180,7 +188,7 @@ static NSURL *YMBestThumbnail(id playerData) {
     // changed() also fires on every progress tick; only rewrite when the
     // job set or a state actually changed.
     NSMutableString *signature = [NSMutableString string];
-    for (YMQueueJob *j in self.jobs) [signature appendFormat:@"%@:%ld;", j.videoID, (long)j.state];
+    for (YMQueueJob *j in self.jobs) [signature appendFormat:@"%@:%ld:%d;", j.videoID, (long)j.state, j.wifiBypass];
     static NSString *lastSignature;
     if ([signature isEqualToString:lastSignature]) return;
     lastSignature = [signature copy];
@@ -197,7 +205,7 @@ static NSURL *YMBestThumbnail(id playerData) {
             @"thumbnailURL": j.thumbnailURL.absoluteString ?: @"",
             @"destination": @(j.destination), @"isShorts": @(j.isShorts),
             @"preference": j.preference ?: @{}, @"audioKeys": j.audioKeys ?: @[],
-            @"captions": captions, @"state": @(j.state), @"error": j.error ?: @"",
+            @"captions": captions, @"state": @(j.state), @"error": j.error ?: @"", @"wifiBypass": @(j.wifiBypass),
         }];
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -235,6 +243,7 @@ static NSURL *YMBestThumbnail(id playerData) {
         job.state = [entry[@"state"] integerValue] == YMQueueStateFailed ? YMQueueStateFailed : YMQueueStateQueued;
         if (job.state == YMQueueStateFailed && [entry[@"error"] isKindOfClass:[NSString class]] && [entry[@"error"] length])
             job.error = entry[@"error"];
+        job.wifiBypass = [entry[@"wifiBypass"] boolValue];
         [self.jobs addObject:job];
     }
     if (self.jobs.count == 0) return;
@@ -335,10 +344,56 @@ static NSURL *YMBestThumbnail(id playerData) {
     [self pump];
 }
 
+// Wi-Fi-only: queued jobs wait until Wi-Fi appears. A download already
+// running is NOT interrupted when the network drops to cellular (the SABR
+// download would restart from scratch); only the next start waits.
+- (BOOL)waitingForWiFi {
+    return IS_ENABLED(DownloadWiFiOnly) && [YouModNetworkMonitor networkType] != 1;
+}
+
+- (BOOL)hasQueuedJobs {
+    for (YMQueueJob *j in self.jobs) if (j.state == YMQueueStateQueued) return YES;
+    return NO;
+}
+
+// The network monitor has no change notification, so poll while jobs wait:
+// flips the "Waiting for Wi-Fi" status and resumes the queue on Wi-Fi.
+- (void)scheduleWiFiPollIfNeeded {
+    if (self.wifiPollScheduled || !IS_ENABLED(DownloadWiFiOnly) || ![self hasQueuedJobs]) return;
+    self.wifiPollScheduled = YES;
+    __weak YMDownloadQueueManager *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        YMDownloadQueueManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.wifiPollScheduled = NO;
+        BOOL waiting = [strongSelf waitingForWiFi];
+        if (waiting != strongSelf.lastWaitingForWiFi) {
+            strongSelf.lastWaitingForWiFi = waiting;
+            [strongSelf changed];
+        }
+        [strongSelf pump];
+        [strongSelf scheduleWiFiPollIfNeeded];
+    });
+}
+
+- (void)downloadNowJob:(YMQueueJob *)job {
+    if (job.state != YMQueueStateQueued) return;
+    job.wifiBypass = YES;
+    _paused = NO;   // explicit manual start also lifts a queue pause
+    [self changed];
+    [self pump];
+}
+
 - (void)pump {
+    [YouModNetworkMonitor startMonitoring];
+    [self scheduleWiFiPollIfNeeded];
     if (self.paused || self.running) return;
+    BOOL waiting = [self waitingForWiFi];
+    if (waiting != self.lastWaitingForWiFi) { self.lastWaitingForWiFi = waiting; [self changed]; }
     YMQueueJob *job = nil;
-    for (YMQueueJob *j in self.jobs) if (j.state == YMQueueStateQueued) { job = j; break; }
+    for (YMQueueJob *j in self.jobs)
+        if (j.state == YMQueueStateQueued && (!waiting || j.wifiBypass)) { job = j; break; }
+    if (!job && waiting && [self hasQueuedJobs]) return;   // poll resumes us on Wi-Fi
     if (!job) {
         if (!self.running) [YMDownloadProgressView setUserHidden:NO];   // queue finished: show progress again next time
         return;
@@ -464,7 +519,7 @@ void YMDownloadQueueAdd(NSString *videoID, NSString *title, NSString *channel, N
     void (^add)(void) = ^{
         // Only say "added" when the job has to wait; one that starts now shows its progress pill.
         YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
-        BOOL waits = m.paused || m.running || YMDownloadIsBusy();
+        BOOL waits = m.paused || m.running || YMDownloadIsBusy() || [m waitingForWiFi];
         for (YMQueueJob *j in m.jobs) if (j.state == YMQueueStateQueued) waits = YES;
         [m addJob:job];
         if (waits) YouModSendSuccess(YMQLoc(@"QUEUE_ADDED", @"Added to download queue"));
@@ -579,7 +634,7 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     return self;
 }
 
-- (void)configureWithJob:(YMQueueJob *)j paused:(BOOL)paused {
+- (void)configureWithJob:(YMQueueJob *)j paused:(BOOL)paused waitingForWiFi:(BOOL)waitingForWiFi {
     if (![self.videoID isEqualToString:j.videoID]) {
         self.videoID = j.videoID;
         self.thumb.image = nil;
@@ -590,8 +645,9 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
     NSString *status, *icon = nil; UIColor *color = UIColor.secondaryLabelColor, *iconColor = UIColor.secondaryLabelColor;
     switch (j.state) {
         case YMQueueStateQueued:
-            status = paused ? YMQLoc(@"QUEUE_PAUSED", @"Paused") : YMQLoc(@"QUEUE_WAITING", @"Waiting");
-            icon = paused ? @"pause.circle" : @"clock";
+            if (paused) { status = YMQLoc(@"QUEUE_PAUSED", @"Paused"); icon = @"pause.circle"; }
+            else if (waitingForWiFi && !j.wifiBypass) { status = YMQLoc(@"QUEUE_WAITING_WIFI", @"Waiting for Wi-Fi"); icon = @"wifi.slash"; }
+            else { status = YMQLoc(@"QUEUE_WAITING", @"Waiting"); icon = @"clock"; }
             break;
         case YMQueueStateRunning:
             status = j.progress > 0 ? [NSString stringWithFormat:@"%@ (%.0f%%)", j.stage, j.progress * 100] : j.stage;
@@ -712,7 +768,7 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     YMQueueCell *cell = [tv dequeueReusableCellWithIdentifier:@"job" forIndexPath:ip];
     YMDownloadQueueManager *m = [YMDownloadQueueManager shared];
-    [cell configureWithJob:m.jobs[ip.row] paused:m.paused];
+    [cell configureWithJob:m.jobs[ip.row] paused:m.paused waitingForWiFi:[m waitingForWiFi]];
     return cell;
 }
 
@@ -737,17 +793,30 @@ static void YMQLoadThumbnail(NSString *videoID, void (^completion)(UIImage *imag
         return [UISwipeActionsConfiguration configurationWithActions:@[retry]];
     }
     if (job.state == YMQueueStateQueued) {
+        NSMutableArray<UIContextualAction *> *actions = [NSMutableArray array];
+        if ([m waitingForWiFi] && !job.wifiBypass) {
+            UIContextualAction *now = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+                                                                              title:YMQLoc(@"QUEUE_DOWNLOAD_NOW", @"Download now")
+                                                                            handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                [m downloadNowJob:job]; done(YES);
+            }];
+            now.backgroundColor = UIColor.systemOrangeColor;
+            now.image = [UIImage systemImageNamed:@"arrow.down.circle"];
+            [actions addObject:now];
+        }
         BOOL isNext = YES;
         for (YMQueueJob *j in m.jobs) if (j.state == YMQueueStateQueued) { isNext = j == job; break; }
-        if (isNext) return nil;
-        UIContextualAction *next = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-                                                                           title:YMQLoc(@"QUEUE_NEXT", @"Next")
-                                                                         handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-            [m moveQueuedJob:job toQueuedIndex:0]; done(YES);
-        }];
-        next.backgroundColor = UIColor.systemBlueColor;
-        next.image = [UIImage systemImageNamed:@"arrow.up.circle"];
-        return [UISwipeActionsConfiguration configurationWithActions:@[next]];
+        if (!isNext) {
+            UIContextualAction *next = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+                                                                               title:YMQLoc(@"QUEUE_NEXT", @"Next")
+                                                                             handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                [m moveQueuedJob:job toQueuedIndex:0]; done(YES);
+            }];
+            next.backgroundColor = UIColor.systemBlueColor;
+            next.image = [UIImage systemImageNamed:@"arrow.up.circle"];
+            [actions addObject:next];
+        }
+        return actions.count ? [UISwipeActionsConfiguration configurationWithActions:actions] : nil;
     }
     return nil;
 }
@@ -830,6 +899,7 @@ NSArray<NSDictionary *> *YMDownloadQueueSnapshot(void) {
             @"stage": j.stage ?: @"",
             @"error": j.error ?: @"",
             @"isNext": @(isNext),
+            @"waitingForWiFi": @(j.state == YMQueueStateQueued && !j.wifiBypass && [[YMDownloadQueueManager shared] waitingForWiFi]),
         }];
     }
     return snapshot;
@@ -879,4 +949,11 @@ void YMDownloadQueuePresentFailure(NSString *videoID, UIViewController *presente
     }
     [alert addAction:[UIAlertAction actionWithTitle:YMQLoc(@"CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+BOOL YMDownloadQueueWaitingForWiFi(void) { return [[YMDownloadQueueManager shared] waitingForWiFi]; }
+
+void YMDownloadQueueDownloadNow(NSString *videoID) {
+    for (YMQueueJob *j in [YMDownloadQueueManager shared].jobs)
+        if ([j.videoID isEqualToString:videoID]) { [[YMDownloadQueueManager shared] downloadNowJob:j]; return; }
 }

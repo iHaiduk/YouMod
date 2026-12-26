@@ -246,6 +246,7 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
     NSArray<YMSettingsItem *> *downloadingItems = @[
             YMToggle(YMLOC(@"DOWNLOAD_MANAGER"), YMLOC(@"DOWNLOAD_MANAGER_DESC"), DownloadManager),
             YMToggle(YMLOC(@"BACKGROUND_DOWNLOAD"), YMLOC(@"BACKGROUND_DOWNLOAD_DESC"), BackgroundDownload),
+            [YMToggle(YMLOC(@"DOWNLOAD_WIFI_ONLY"), YMLOC(@"DOWNLOAD_WIFI_ONLY_DESC"), DownloadWiFiOnly) visibleWhenBoolKey:DownloadManager],
             [YMTextSegment(YMLOC(@"DOWNLOAD_FORMAT"), DownloadFormatMode, (@[YMLOC(@"DOWNLOAD_FORMAT_COMPATIBLE"), YMLOC(@"DOWNLOAD_FORMAT_MAXIMUM")]), 0) visibleWhenBoolKey:DownloadManager],
             [YMAction(YMLOC(@"DOWNLOAD_STORAGE"), YMDownloadStorageSummary(), ^(UIViewController *vc) {
                 YouModSendToast(YMDownloadStorageSummary());

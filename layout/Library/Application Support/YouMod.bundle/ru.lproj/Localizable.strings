@@ -142,6 +142,8 @@
 "QUEUE_RETRY" = "Повторить";
 "QUEUE_COPY_LOG" = "Копировать лог";
 "QUEUE_ERROR_UNKNOWN" = "Неизвестная ошибка";
+"QUEUE_WAITING_WIFI" = "Ожидает Wi-Fi";
+"QUEUE_DOWNLOAD_NOW" = "Скачать сейчас";
 "PLAY_QUEUE_PLAYING_NEXT" = "Будет следующим";
 "PLAY_QUEUE_ADDED" = "Добавлено в очередь";
 "PLAY_QUEUE_REMOVE" = "Убрать";
@@ -953,6 +955,8 @@
 "DOWNLOAD_STORAGE_SUMMARY" = "Скачанное: %@ · Свободно: %@";
 "DOWNLOAD_STORAGE_UNKNOWN" = "неизвестно";
 "DOWNLOAD_NOT_ENOUGH_SPACE" = "Недостаточно свободного места: нужно около %@ (с учётом склейки), доступно %@";
+"DOWNLOAD_WIFI_ONLY" = "Скачивать только по Wi-Fi";
+"DOWNLOAD_WIFI_ONLY_DESC" = "Очередь ждёт Wi-Fi. Уже идущая загрузка завершится, даже если сеть переключится на сотовую.";
 
 "DUAL_CAPTIONS_CENTER" = "По центру";
 "DUAL_CAPTIONS_BACKGROUND" = "Фон второго ряда";

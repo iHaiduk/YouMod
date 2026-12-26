@@ -144,6 +144,8 @@
 "QUEUE_RETRY" = "Retry";
 "QUEUE_COPY_LOG" = "Copy log";
 "QUEUE_ERROR_UNKNOWN" = "Unknown error";
+"QUEUE_WAITING_WIFI" = "Waiting for Wi-Fi";
+"QUEUE_DOWNLOAD_NOW" = "Download now";
 "PLAY_QUEUE_PLAYING_NEXT" = "Playing next";
 "PLAY_QUEUE_ADDED" = "Added to queue";
 "PLAY_QUEUE_REMOVE" = "Remove";
@@ -955,6 +957,8 @@
 "DOWNLOAD_STORAGE_SUMMARY" = "Downloads: %@ · Free: %@";
 "DOWNLOAD_STORAGE_UNKNOWN" = "unknown";
 "DOWNLOAD_NOT_ENOUGH_SPACE" = "Not enough free space: needs about %@ free (including merging), %@ available";
+"DOWNLOAD_WIFI_ONLY" = "Downloads over Wi-Fi only";
+"DOWNLOAD_WIFI_ONLY_DESC" = "Queued downloads wait for Wi-Fi. A download already running finishes, even if the network drops to cellular.";
 
 "DUAL_CAPTIONS_CENTER" = "Center";
 "DUAL_CAPTIONS_BACKGROUND" = "Second row background";
