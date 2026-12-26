@@ -19,8 +19,7 @@ static BOOL YMBGWasBusy;
 
 static NSData *YMBGSilentWAV(void) {
     // 1s of 8kHz 16-bit mono silence, built in memory (no bundled asset).
-    const uint32_t sampleRate = 8000;
-    const uint32_t dataSize = sampleRate * 2;
+    enum { sampleRate = 8000, dataSize = sampleRate * 2 };
     NSMutableData *wav = [NSMutableData dataWithCapacity:44 + dataSize];
     struct {
         char riff[4]; uint32_t size; char wave[4];
