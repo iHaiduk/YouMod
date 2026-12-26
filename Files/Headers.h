@@ -585,6 +585,11 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 + (void)deleteThumbnailsForFile:(NSURL *)fileURL;
 + (NSString *)fourCCString:(FourCharCode)code;
 + (NSString *)mediaInfoStringForFile:(NSURL *)fileURL bytes:(unsigned long long)bytes;
+// Playback resume: saved position/duration per downloaded file (keyed by file name).
++ (void)savePlaybackPosition:(double)position duration:(double)duration forURL:(NSURL *)url;
++ (void)clearPlaybackPositionForURL:(NSURL *)url;
++ (double)resumePositionForURL:(NSURL *)url;   // 0 when there is nothing worth resuming
++ (double)watchProgressForURL:(NSURL *)url;    // 0...1 for the library cell bar, 0 when none/finished
 @end
 
 @interface YMLibraryStyle : NSObject
@@ -598,6 +603,10 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 @property (nonatomic, strong) YTQTMButton *menuButton;
 // Playlist rows swap the ellipsis for a lock toggle in the same slot/layout.
 @property (nonatomic, strong) YTQTMButton *lockButton;
+@property (nonatomic, strong) UIView *watchProgressTrackView;
+@property (nonatomic, strong) UIView *watchProgressFillView;
+@property (nonatomic, strong) NSLayoutConstraint *watchProgressFillWidthConstraint;
+- (void)setWatchProgress:(double)progress;
 @property (nonatomic, strong) UIView *selectionBox;
 @property (nonatomic, strong) UIImageView *selectionCheckView;
 // Called with the button itself so the sheet can anchor its iPad popover.
@@ -614,6 +623,28 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 - (void)playerViewControllerDidStopPictureInPicture:(AVPlayerViewController *)playerViewController;
 - (void)playerViewController:(AVPlayerViewController *)playerViewController failedToStartPictureInPictureWithError:(NSError *)error;
 @end
+
+// Fullscreen player for downloaded files: queue over the displayed library list,
+// resume, Now Playing + remote commands, speed/subtitles, shuffle/repeat (YMLibrary.x).
+@interface YMLibraryPlayerViewController : AVPlayerViewController
+@end
+
+@interface YMLibraryPlayerController : NSObject
++ (instancetype)sharedController;
+@property (nonatomic, readonly, getter=isActive) BOOL active;
+// Directly playable URL (original file or cached conversion), nil when conversion is needed first.
++ (NSURL *)readyPlayableURLForRow:(YMLibraryRow *)row;
++ (void)convertRow:(YMLibraryRow *)row completion:(void (^)(NSURL *convertedURL, NSString *failure))completion;
+- (void)startWithQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index playableURL:(NSURL *)playableURL presenter:(UIViewController *)presenter;
+- (BOOL)seekByInterval:(CGFloat)delta;
+- (void)handlePlayerVCDismissed;
+- (void)handlePlayerVCAppeared;
+- (void)handlePiPStopped;
+@end
+
+// Player.x remote-command remapping must yield while the library player owns the controls.
+extern BOOL YouModLibraryPlayerRemoteActive(void);
+extern BOOL YouModLibrarySeekByInterval(CGFloat delta);
 
 @interface YMLibraryRefreshControl : UIView
 @property (nonatomic, copy) void (^onRefresh)(void);

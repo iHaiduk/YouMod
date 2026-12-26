@@ -49,6 +49,9 @@ static NSMutableArray *gYouModRemoteCommandTargetProxies = nil;
 // Points the system now-playing skip controls (lock screen, Bluetooth, Control Center, CarPlay) at our
 // per-direction seek, disabling previous/next. Handlers installed once; %hook MPRemoteCommand enforces the state.
 + (void)configure {
+    // While the library player is open it owns next/previous/skip; it re-runs
+    // configure on teardown to restore this remapping.
+    if (YouModLibraryPlayerRemoteActive()) return;
     MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
     BOOL back = IS_ENABLED(SkipBackwardEnabled);
     BOOL fwd = IS_ENABLED(SkipForwardEnabled);
@@ -87,6 +90,7 @@ static NSMutableArray *gYouModRemoteCommandTargetProxies = nil;
 // Seeks the active player by delta seconds, clamped to [0, duration]. Returns NO if no player is active.
 // Runs on the main queue since remote command handlers may arrive off-main (Bluetooth/CarPlay).
 + (BOOL)seekByInterval:(CGFloat)delta {
+    if (YouModLibrarySeekByInterval(delta)) return YES;
     YTPlayerViewController *player = YouModCurrentPlayerViewController;
     if (!player) return NO;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -141,8 +145,9 @@ static NSMutableArray *gYouModRemoteCommandTargetProxies = nil;
 @implementation YouModRemoteCommandTargetProxy
 - (MPRemoteCommandHandlerStatus)youModHandleRemoteCommandEvent:(MPRemoteCommandEvent *)event {
     if ([YouModRemoteSkipCommands isPreviousNextCommand:event.command]) {
-        BOOL remapped = ([YouModRemoteSkipCommands isPreviousTrackCommand:event.command] && IS_ENABLED(SkipBackwardEnabled))
-            || ([YouModRemoteSkipCommands isNextTrackCommand:event.command] && IS_ENABLED(SkipForwardEnabled));
+        BOOL remapped = !YouModLibraryPlayerRemoteActive()
+            && (([YouModRemoteSkipCommands isPreviousTrackCommand:event.command] && IS_ENABLED(SkipBackwardEnabled))
+            || ([YouModRemoteSkipCommands isNextTrackCommand:event.command] && IS_ENABLED(SkipForwardEnabled)));
         if (remapped) {
             return [YouModRemoteSkipCommands statusForSeek:[YouModRemoteSkipCommands handlePreviousNextRemoteCommand:event]];
         }
@@ -197,8 +202,9 @@ void YouModConfigureRemoteSkipCommands() {
 - (id)addTargetWithHandler:(YouModRemoteCommandHandler)handler {
     if ([YouModRemoteSkipCommands isPreviousNextCommand:self]) {
         YouModRemoteCommandHandler wrappedHandler = ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
-            BOOL remapped = ([YouModRemoteSkipCommands isPreviousTrackCommand:event.command] && IS_ENABLED(SkipBackwardEnabled))
-                || ([YouModRemoteSkipCommands isNextTrackCommand:event.command] && IS_ENABLED(SkipForwardEnabled));
+            BOOL remapped = !YouModLibraryPlayerRemoteActive()
+                && (([YouModRemoteSkipCommands isPreviousTrackCommand:event.command] && IS_ENABLED(SkipBackwardEnabled))
+                || ([YouModRemoteSkipCommands isNextTrackCommand:event.command] && IS_ENABLED(SkipForwardEnabled)));
             if (remapped) {
                 return [YouModRemoteSkipCommands statusForSeek:[YouModRemoteSkipCommands handlePreviousNextRemoteCommand:event]];
             }
@@ -213,6 +219,7 @@ void YouModConfigureRemoteSkipCommands() {
 }
 
 - (void)setEnabled:(BOOL)enabled {
+    if (YouModLibraryPlayerRemoteActive()) { %orig(enabled); return; }
     if ([YouModRemoteSkipCommands isPreviousTrackCommand:self] && IS_ENABLED(SkipBackwardEnabled)) enabled = NO;
     else if ([YouModRemoteSkipCommands isNextTrackCommand:self] && IS_ENABLED(SkipForwardEnabled)) enabled = NO;
     else if ([YouModRemoteSkipCommands isSkipBackwardCommand:self] && IS_ENABLED(SkipBackwardEnabled)) enabled = YES;

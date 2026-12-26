@@ -213,6 +213,20 @@
 "LIBRARY_RENAME_FAILED" = "Couldn't rename the file";
 "LIBRARY_NO_VIDEO_ID" = "Couldn't find this video's ID";
 
+"LIBRARY_PLAYER_PREVIOUS" = "Previous";
+"LIBRARY_PLAYER_NEXT" = "Next";
+"LIBRARY_PLAYER_SHUFFLE" = "Shuffle";
+"LIBRARY_PLAYER_REPEAT" = "Repeat";
+"LIBRARY_PLAYER_REPEAT_ALL" = "All";
+"LIBRARY_PLAYER_REPEAT_ONE" = "One";
+"LIBRARY_PLAYER_ON" = "On";
+"LIBRARY_PLAYER_OFF" = "Off";
+"LIBRARY_PLAYER_MENU" = "Playback options";
+"LIBRARY_PLAYER_SPEED" = "Playback speed";
+"LIBRARY_PLAYER_SUBTITLES" = "Subtitles";
+"LIBRARY_PLAYER_SUBTITLES_OFF" = "Off";
+"LIBRARY_PLAYER_NO_SUBTITLES" = "No subtitles";
+
 /* Appearance */
 
 "OLED_THEME" = "OLED dark mode";

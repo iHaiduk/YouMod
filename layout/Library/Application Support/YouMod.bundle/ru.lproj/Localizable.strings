@@ -211,6 +211,20 @@
 "LIBRARY_RENAME_FAILED" = "Не удалось переименовать файл";
 "LIBRARY_NO_VIDEO_ID" = "Не удалось найти ID этого видео";
 
+"LIBRARY_PLAYER_PREVIOUS" = "Предыдущее";
+"LIBRARY_PLAYER_NEXT" = "Следующее";
+"LIBRARY_PLAYER_SHUFFLE" = "Перемешать";
+"LIBRARY_PLAYER_REPEAT" = "Повтор";
+"LIBRARY_PLAYER_REPEAT_ALL" = "Все";
+"LIBRARY_PLAYER_REPEAT_ONE" = "Один";
+"LIBRARY_PLAYER_ON" = "Вкл";
+"LIBRARY_PLAYER_OFF" = "Выкл";
+"LIBRARY_PLAYER_MENU" = "Параметры воспроизведения";
+"LIBRARY_PLAYER_SPEED" = "Скорость воспроизведения";
+"LIBRARY_PLAYER_SUBTITLES" = "Субтитры";
+"LIBRARY_PLAYER_SUBTITLES_OFF" = "Выкл";
+"LIBRARY_PLAYER_NO_SUBTITLES" = "Нет субтитров";
+
 /* Appearance */
 
 "OLED_THEME" = "Тёмная тема OLED";

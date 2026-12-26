@@ -59,6 +59,57 @@ static NSString * const kYMLibraryTypePrivate = @"Private";
     [defaults setObject:metadata forKey:kYMLibraryMetadataDefaultsKey];
 }
 
+#pragma mark - Playback resume
+
+static NSString * const kYMLibraryPositionsDefaultsKey = @"YouModLibraryPlaybackPositions";
+
++ (NSMutableDictionary *)playbackPositions {
+    NSDictionary *stored = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kYMLibraryPositionsDefaultsKey];
+    return [stored isKindOfClass:[NSDictionary class]] ? [stored mutableCopy] : [NSMutableDictionary dictionary];
+}
+
++ (void)savePlaybackPosition:(double)position duration:(double)duration forURL:(NSURL *)url {
+    if (!url || !(duration > 0) || !(position >= 0)) return;
+    // Finished (or effectively finished) files start over next time.
+    if (position >= duration - 10 || position / duration > 0.97) {
+        [self clearPlaybackPositionForURL:url];
+        return;
+    }
+    NSMutableDictionary *positions = [self playbackPositions];
+    positions[[self metadataKeyForURL:url]] = @{@"position": @(position), @"duration": @(duration)};
+    [[NSUserDefaults standardUserDefaults] setObject:positions forKey:kYMLibraryPositionsDefaultsKey];
+}
+
++ (void)clearPlaybackPositionForURL:(NSURL *)url {
+    if (!url) return;
+    NSMutableDictionary *positions = [self playbackPositions];
+    if (!positions[[self metadataKeyForURL:url]]) return;
+    [positions removeObjectForKey:[self metadataKeyForURL:url]];
+    [[NSUserDefaults standardUserDefaults] setObject:positions forKey:kYMLibraryPositionsDefaultsKey];
+}
+
++ (NSDictionary *)savedPlaybackEntryForURL:(NSURL *)url {
+    NSDictionary *entry = [self playbackPositions][[self metadataKeyForURL:url]];
+    return [entry isKindOfClass:[NSDictionary class]] ? entry : nil;
+}
+
+// Only long files resume, and never into the opening or closing seconds.
++ (double)resumePositionForURL:(NSURL *)url {
+    NSDictionary *entry = [self savedPlaybackEntryForURL:url];
+    double position = [entry[@"position"] doubleValue];
+    double duration = [entry[@"duration"] doubleValue];
+    if (duration < 120 || position < 10 || duration - position <= 30 || position > duration * 0.95) return 0;
+    return position;
+}
+
++ (double)watchProgressForURL:(NSURL *)url {
+    NSDictionary *entry = [self savedPlaybackEntryForURL:url];
+    double position = [entry[@"position"] doubleValue];
+    double duration = [entry[@"duration"] doubleValue];
+    if (!(duration > 0) || position <= 3 || position / duration > 0.97) return 0;
+    return MIN(position / duration, 0.98);
+}
+
 + (NSArray<NSDictionary *> *)playlists {
     NSArray *playlists = [[NSUserDefaults standardUserDefaults] arrayForKey:kYMLibraryPlaylistsDefaultsKey];
     return [playlists isKindOfClass:[NSArray class]] ? playlists : @[];
@@ -318,11 +369,22 @@ static void ymAppendStreamLines(NSArray<NSDictionary *> *streams, NSMutableArray
         _lockButton.hidden = YES;
         _lockButton.translatesAutoresizingMaskIntoConstraints = NO;
 
+        // Thin watched-progress bar pinned to the thumbnail's bottom edge.
+        _watchProgressTrackView = [UIView new];
+        _watchProgressTrackView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.35];
+        _watchProgressTrackView.hidden = YES;
+        _watchProgressTrackView.translatesAutoresizingMaskIntoConstraints = NO;
+        _watchProgressFillView = [UIView new];
+        _watchProgressFillView.backgroundColor = [YMHelpers accentColor];
+        _watchProgressFillView.translatesAutoresizingMaskIntoConstraints = NO;
+        [_watchProgressTrackView addSubview:_watchProgressFillView];
+
         [self.contentView addSubview:_thumbnailImageView];
         [self.contentView addSubview:_titleLabel];
         [self.contentView addSubview:_sizeLabel];
         [self.contentView addSubview:_menuButton];
         [self.contentView addSubview:_lockButton];
+        [self.contentView addSubview:_watchProgressTrackView];
 
         [NSLayoutConstraint activateConstraints:@[
             [_thumbnailImageView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor],
@@ -349,9 +411,32 @@ static void ymAppendStreamLines(NSArray<NSDictionary *> *streams, NSMutableArray
             [_sizeLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
             [_sizeLabel.trailingAnchor constraintEqualToAnchor:_titleLabel.trailingAnchor],
             [_sizeLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-14],
+
+            [_watchProgressTrackView.leadingAnchor constraintEqualToAnchor:_thumbnailImageView.leadingAnchor],
+            [_watchProgressTrackView.trailingAnchor constraintEqualToAnchor:_thumbnailImageView.trailingAnchor],
+            [_watchProgressTrackView.bottomAnchor constraintEqualToAnchor:_thumbnailImageView.bottomAnchor],
+            [_watchProgressTrackView.heightAnchor constraintEqualToConstant:3],
+            [_watchProgressFillView.leadingAnchor constraintEqualToAnchor:_watchProgressTrackView.leadingAnchor],
+            [_watchProgressFillView.topAnchor constraintEqualToAnchor:_watchProgressTrackView.topAnchor],
+            [_watchProgressFillView.bottomAnchor constraintEqualToAnchor:_watchProgressTrackView.bottomAnchor],
         ]];
     }
     return self;
+}
+
+- (void)setWatchProgress:(double)progress {
+    BOOL visible = progress > 0.01;
+    self.watchProgressTrackView.hidden = !visible;
+    if (self.watchProgressFillWidthConstraint) {
+        [NSLayoutConstraint deactivateConstraints:@[self.watchProgressFillWidthConstraint]];
+        self.watchProgressFillWidthConstraint = nil;
+    }
+    if (visible) {
+        self.watchProgressFillWidthConstraint = [self.watchProgressFillView.widthAnchor
+            constraintEqualToAnchor:self.watchProgressTrackView.widthAnchor
+                         multiplier:(CGFloat)MIN(MAX(progress, 0.02), 1.0)];
+        self.watchProgressFillWidthConstraint.active = YES;
+    }
 }
 
 - (void)menuTapped {
@@ -448,6 +533,9 @@ static AVPlayer *ymLibraryPlayer = nil;
 // Library player was playing when the app left the foreground. Cleared when the app is active again.
 static BOOL ymLibraryKeepAlive = NO;
 static BOOL ymLibraryPiPActive = NO;
+// Playback was paused by an interruption or a route change; the background
+// keep-alive must not resurrect it. Cleared by any explicit play.
+static BOOL ymLibraryPlaybackSuppressed = NO;
 // Player was detached from its view controller to keep video files playing in the background.
 static BOOL ymLibraryPlayerDetached = NO;
 
@@ -484,7 +572,7 @@ static void YMLibraryActivatePlaybackSession(void) {
 // files: a player that is not attached to any view is allowed to keep playing its audio.
 static void YMLibraryResumeInBackground(BOOL detach) {
     AVPlayer *player = ymLibraryPlayer;
-    if (!ymLibraryKeepAlive || !player) return;
+    if (!ymLibraryKeepAlive || ymLibraryPlaybackSuppressed || !player) return;
     if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) return;
     if (player.timeControlStatus != AVPlayerTimeControlStatusPaused) return;
     YMLibraryActivatePlaybackSession();
@@ -575,6 +663,7 @@ static void YMLibraryInstallBackgroundObservers(void) {
 }
 - (void)playerViewControllerDidStopPictureInPicture:(AVPlayerViewController *)playerViewController {
     ymLibraryPiPActive = NO;
+    [[YMLibraryPlayerController sharedController] handlePiPStopped];
 }
 - (void)playerViewController:(AVPlayerViewController *)playerViewController failedToStartPictureInPictureWithError:(NSError *)error {
     ymLibraryPiPActive = NO;
@@ -597,6 +686,1036 @@ static void YMLibraryInstallBackgroundObservers(void) {
     return delegate;
 }
 @end
+
+#pragma mark - Library player controller (queue, resume, Now Playing, speed/subtitles)
+
+typedef MPRemoteCommandHandlerStatus (^YMLibraryRemoteHandler)(MPRemoteCommandEvent *event);
+
+typedef NS_ENUM(NSInteger, YMLibraryRepeatMode) {
+    YMLibraryRepeatModeOff,
+    YMLibraryRepeatModeAll,
+    YMLibraryRepeatModeOne,
+};
+
+static void *kYMLibraryRateContext = &kYMLibraryRateContext;
+static void *kYMLibraryTimeControlContext = &kYMLibraryTimeControlContext;
+static void *kYMLibraryItemStatusContext = &kYMLibraryItemStatusContext;
+static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlaybackRate";
+
+@interface YMLibraryPlayerController ()
+@property (nonatomic, assign, getter=isActive) BOOL active;
+@property (nonatomic, strong) NSArray<YMLibraryRow *> *queue;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *order; // queue indices in playback order
+@property (nonatomic, assign) NSInteger orderPosition;
+@property (nonatomic, assign) NSInteger index;        // queue index of the loaded item
+@property (nonatomic, assign) NSInteger pendingIndex; // queue index being converted, -1 when none
+@property (nonatomic, assign) NSUInteger generation;  // invalidates stale conversion completions
+@property (nonatomic, strong) YMLibraryPlayerViewController *playerVC;
+@property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic, strong) YMLibraryRow *currentRow;
+@property (nonatomic, assign) BOOL shuffle;
+@property (nonatomic, assign) YMLibraryRepeatMode repeatMode;
+@property (nonatomic, assign) float playbackRate;
+@property (nonatomic, copy) NSString *subtitlePreference; // nil = system default, @"" = off, else language tag
+@property (nonatomic, strong) id periodicObserver;
+@property (nonatomic, assign) double lastObservedTime;
+@property (nonatomic, assign) NSInteger saveTick;
+@property (nonatomic, strong) NSMutableArray<NSArray *> *remoteTargets; // @[command, token]
+@property (nonatomic, strong) NSMutableArray<NSArray *> *savedCommandStates; // @[command, enabled]
+@property (nonatomic, assign) BOOL wasPlayingBeforeInterruption;
+@property (nonatomic, assign) BOOL dismissedWhilePiP;
+@property (nonatomic, strong) MPMediaItemArtwork *cachedArtwork;
+@property (nonatomic, copy) NSString *cachedArtworkPath;
+@property (nonatomic, copy) NSString *cachedChannel;
+// Overlay UI
+@property (nonatomic, strong) UIStackView *overlayBar;
+@property (nonatomic, strong) UIButton *previousButton;
+@property (nonatomic, strong) UIButton *nextButton;
+@property (nonatomic, strong) UIButton *shuffleButton;
+@property (nonatomic, strong) UIButton *repeatButton;
+@property (nonatomic, strong) UIButton *menuButton;
+@property (nonatomic, strong) UIView *convertingView;
+@property (nonatomic, strong) UIImageView *audioArtworkView;
+@property (nonatomic, strong) UILabel *audioTitleLabel;
+@property (nonatomic, strong) NSTimer *overlayFadeTimer;
+@end
+
+@implementation YMLibraryPlayerViewController
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [[YMLibraryPlayerController sharedController] handlePlayerVCAppeared];
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || (self.presentingViewController == nil && self.isMovingFromParentViewController)) {
+        [[YMLibraryPlayerController sharedController] handlePlayerVCDismissed];
+    }
+}
+@end
+
+@implementation YMLibraryPlayerController
+
++ (instancetype)sharedController {
+    static YMLibraryPlayerController *controller;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ controller = [YMLibraryPlayerController new]; });
+    return controller;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _pendingIndex = -1;
+        _index = -1;
+        float savedRate = [[NSUserDefaults standardUserDefaults] floatForKey:kYMLibraryPlaybackRateDefaultsKey];
+        _playbackRate = (savedRate >= 0.5f && savedRate <= 2.0f) ? savedRate : 1.0f;
+        _remoteTargets = [NSMutableArray array];
+        _savedCommandStates = [NSMutableArray array];
+    }
+    return self;
+}
+
+#pragma mark - Resolving a playable file (conversion shared with the library tap path)
+
++ (BOOL)assetIsPlayable:(NSURL *)url {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    // The deprecated isPlayable flag reports NO for playable m4a audio, so decide from the
+    // tracks the asset exposes: m4a/AAC has an audio track, mka/mkv containers expose none.
+    return [asset tracksWithMediaType:AVMediaTypeVideo].count > 0
+        || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+}
+
+// Cached conversion, keyed by name+size+mtime so a re-download reconverts.
++ (NSURL *)convertedCacheURLForRow:(YMLibraryRow *)row {
+    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil];
+    NSString *cacheKey = [NSString stringWithFormat:@"%@-%llu-%lld",
+        fileURL.lastPathComponent.stringByDeletingPathExtension,
+        [attrs[NSFileSize] unsignedLongLongValue],
+        (long long)[attrs[NSFileModificationDate] timeIntervalSince1970]];
+    NSURL *cacheDir = [[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory
+                                                               inDomains:NSUserDomainMask] firstObject]
+                       URLByAppendingPathComponent:@"YouModPlaybackCache" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:cacheDir
+                             withIntermediateDirectories:YES attributes:nil error:nil];
+    return [cacheDir URLByAppendingPathComponent:
+        [cacheKey stringByAppendingPathExtension:row.isAudio ? @"m4a" : @"mp4"]];
+}
+
++ (NSURL *)readyPlayableURLForRow:(YMLibraryRow *)row {
+    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    if ([self assetIsPlayable:fileURL]) return fileURL;
+    NSURL *convertedURL = [self convertedCacheURLForRow:row];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]) {
+        if ([self assetIsPlayable:convertedURL]) return convertedURL;
+        [[NSFileManager defaultManager] removeItemAtURL:convertedURL error:nil];
+    }
+    return nil;
+}
+
++ (void)convertRow:(YMLibraryRow *)row completion:(void (^)(NSURL *convertedURL, NSString *failure))completion {
+    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    NSURL *convertedURL = [self convertedCacheURLForRow:row];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *failure = nil;
+        BOOL ok = YMFFmpegConvertForPlayback(fileURL, convertedURL, &failure);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok ? convertedURL : nil, failure);
+        });
+    });
+}
+
+#pragma mark - Starting / stopping
+
+- (void)startWithQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index playableURL:(NSURL *)playableURL presenter:(UIViewController *)presenter {
+    if (queue.count == 0 || index < 0 || index >= (NSInteger)queue.count || !presenter) return;
+    if (self.active) [self teardown];
+    // Stop everything else that is playing (YouTube's player and any AVPlayer) so it doesn't mix with the opened file.
+    YouModPauseAllPlayers();
+
+    self.queue = queue;
+    self.shuffle = NO;
+    self.repeatMode = YMLibraryRepeatModeOff;
+    self.order = [NSMutableArray arrayWithCapacity:queue.count];
+    for (NSInteger i = 0; i < (NSInteger)queue.count; i++) [self.order addObject:@(i)];
+    self.orderPosition = index;
+    self.pendingIndex = -1;
+    self.dismissedWhilePiP = NO;
+    self.active = YES;
+
+    YMLibraryPlayerViewController *playerVC = [YMLibraryPlayerViewController new];
+    playerVC.allowsPictureInPicturePlayback = YES;
+    playerVC.entersFullScreenWhenPlaybackBegins = YES;
+    AVPlayer *player = [AVPlayer playerWithURL:playableURL];
+    // Keep video files playing (audio continues) when the app is backgrounded or the screen locks.
+    player.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible;
+    playerVC.player = player;
+    playerVC.delegate = [YMLibraryPlayerPiPDelegate sharedDelegate];
+    self.playerVC = playerVC;
+    self.player = player;
+    ymLibraryPlayerVC = playerVC;
+    ymLibraryPlayer = player;
+    ymLibraryPlayerDetached = NO;
+    ymLibraryPiPActive = NO;
+    ymLibraryPlaybackSuppressed = NO;
+    YMLibraryInstallBackgroundObservers();
+
+    [self buildOverlay];
+    [self installPlayerObservers];
+    [self installRemoteCommands];
+    [self installInterruptionObservers];
+    [self loadItemAtIndex:index playableURL:playableURL autoplay:NO];
+
+    YMLibraryActivatePlaybackSession();
+    __weak typeof(self) weakSelf = self;
+    [presenter presentViewController:playerVC animated:YES completion:^{
+        // Pausing YouTube's player above can make YouTube release the audio session; take it back.
+        YMLibraryActivatePlaybackSession();
+        [weakSelf play];
+    }];
+}
+
+- (void)handlePlayerVCAppeared {
+    if (!self.active) return;
+    self.dismissedWhilePiP = NO;
+    [self pokeOverlay];
+}
+
+- (void)handlePlayerVCDismissed {
+    if (!self.active) return;
+    // Dismissed while PiP is playing: playback continues in the PiP window, teardown waits for PiP stop.
+    if (ymLibraryPiPActive) {
+        self.dismissedWhilePiP = YES;
+        [self saveCurrentPosition];
+        return;
+    }
+    [self teardown];
+}
+
+- (void)handlePiPStopped {
+    if (!self.active) return;
+    // Restore re-presents the player before PiP stops; only a player that is gone for good ends here.
+    if (self.dismissedWhilePiP || !self.playerVC.presentingViewController) [self teardown];
+}
+
+- (void)teardown {
+    if (!self.active) return;
+    self.active = NO;
+    self.generation++;
+    [self saveCurrentPosition];
+    [self.player pause];
+    [self removePlayerObservers];
+    [self removeInterruptionObservers];
+    [self removeRemoteCommands];
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+    if (@available(iOS 13.0, *)) [MPNowPlayingInfoCenter defaultCenter].playbackState = MPNowPlayingPlaybackStateStopped;
+    [self.overlayFadeTimer invalidate];
+    self.overlayFadeTimer = nil;
+    ymLibraryPlayer = nil;
+    ymLibraryPlayerVC = nil;
+    ymLibraryKeepAlive = NO;
+    ymLibraryPiPActive = NO;
+    ymLibraryPlayerDetached = NO;
+    ymLibraryPlaybackSuppressed = NO;
+    self.queue = nil;
+    self.order = nil;
+    self.currentRow = nil;
+    self.playerVC = nil;
+    self.player = nil;
+    self.index = -1;
+    self.pendingIndex = -1;
+    self.cachedArtwork = nil;
+    self.cachedArtworkPath = nil;
+    self.cachedChannel = nil;
+}
+
+#pragma mark - Queue navigation
+
+- (void)rebuildOrderKeepingCurrent {
+    self.order = [NSMutableArray arrayWithCapacity:self.queue.count];
+    if (self.shuffle) {
+        [self.order addObject:@(self.index)];
+        NSMutableArray<NSNumber *> *rest = [NSMutableArray array];
+        for (NSInteger i = 0; i < (NSInteger)self.queue.count; i++) {
+            if (i != self.index) [rest addObject:@(i)];
+        }
+        for (NSInteger i = (NSInteger)rest.count - 1; i > 0; i--) {
+            [rest exchangeObjectAtIndex:i withObjectAtIndex:arc4random_uniform((uint32_t)(i + 1))];
+        }
+        [self.order addObjectsFromArray:rest];
+        self.orderPosition = 0;
+    } else {
+        for (NSInteger i = 0; i < (NSInteger)self.queue.count; i++) [self.order addObject:@(i)];
+        self.orderPosition = self.index;
+    }
+}
+
+// Next queue index in playback order, or -1 at the end (repeat-all wraps, reshuffling when needed).
+- (NSInteger)nextIndexWrapping:(BOOL)wrap {
+    if (self.queue.count == 0) return -1;
+    NSInteger base = self.pendingIndex >= 0 ? [self.order indexOfObject:@(self.pendingIndex)] : self.orderPosition;
+    if (base == NSNotFound) base = self.orderPosition;
+    if (base + 1 < (NSInteger)self.order.count) return [self.order[base + 1] integerValue];
+    if (!wrap || self.queue.count == 1) return wrap ? self.index : -1;
+    if (self.shuffle) {
+        NSInteger lastPlayed = [self.order.lastObject integerValue];
+        NSMutableArray<NSNumber *> *fresh = [NSMutableArray arrayWithCapacity:self.queue.count];
+        for (NSInteger i = 0; i < (NSInteger)self.queue.count; i++) [fresh addObject:@(i)];
+        for (NSInteger i = (NSInteger)fresh.count - 1; i > 0; i--) {
+            [fresh exchangeObjectAtIndex:i withObjectAtIndex:arc4random_uniform((uint32_t)(i + 1))];
+        }
+        if ([fresh.firstObject integerValue] == lastPlayed && fresh.count > 1) {
+            [fresh exchangeObjectAtIndex:0 withObjectAtIndex:1];
+        }
+        self.order = fresh;
+        self.orderPosition = -1;
+    }
+    return [self.order.firstObject integerValue];
+}
+
+- (void)goToIndex:(NSInteger)index {
+    if (!self.active || index < 0 || index >= (NSInteger)self.queue.count) return;
+    if (index == self.index && self.pendingIndex < 0) {
+        [self seekToTime:0];
+        [self play];
+        return;
+    }
+    YMLibraryRow *row = self.queue[index];
+    [self saveCurrentPosition];
+    NSURL *readyURL = [YMLibraryPlayerController readyPlayableURLForRow:row];
+    if (readyURL) {
+        self.pendingIndex = -1;
+        self.generation++;
+        [self loadItemAtIndex:index playableURL:readyURL autoplay:YES];
+        return;
+    }
+    // MKV/MKA without a cached conversion: convert behind a spinner in the player.
+    // The current item stays loaded (paused) so a failure or a newer navigation
+    // never breaks the queue; the generation token drops stale completions.
+    [self.player pause];
+    self.pendingIndex = index;
+    NSUInteger generation = ++self.generation;
+    self.convertingView.hidden = NO;
+    [self updateNowPlaying];
+    __weak typeof(self) weakSelf = self;
+    [YMLibraryPlayerController convertRow:row completion:^(NSURL *convertedURL, NSString *failure) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.active || strongSelf.generation != generation) return;
+        strongSelf.convertingView.hidden = YES;
+        strongSelf.pendingIndex = -1;
+        if (convertedURL) {
+            [strongSelf loadItemAtIndex:index playableURL:convertedURL autoplay:YES];
+        } else {
+            [strongSelf presentConversionFailure:failure row:row];
+            [strongSelf updateNowPlaying];
+        }
+    }];
+}
+
+- (void)presentConversionFailure:(NSString *)failure row:(YMLibraryRow *)row {
+    if (!self.playerVC.presentingViewController && !ymLibraryPiPActive) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LOC(@"LIBRARY_PLAYBACK_FAILED")
+                         message:failure
+                  preferredStyle:UIAlertControllerStyleAlert];
+    NSURL *fileURL = row.path ? [NSURL fileURLWithPath:row.path] : nil;
+    __weak typeof(self) weakSelf = self;
+    if (fileURL) [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_SHARE")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *action) {
+        YouModShareItem(fileURL, weakSelf.playerVC, nil);
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+                                               style:UIAlertActionStyleCancel handler:nil]];
+    [self.playerVC presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)playNext {
+    NSInteger next = [self nextIndexWrapping:self.repeatMode == YMLibraryRepeatModeAll];
+    if (next < 0) return;
+    [self goToIndex:next];
+}
+
+- (void)playPrevious {
+    if (!self.active || self.queue.count == 0) return;
+    // Like the original player: a few seconds in, previous restarts the track.
+    if (self.pendingIndex < 0 && CMTimeGetSeconds(self.player.currentTime) > 3) {
+        [self seekToTime:0];
+        [self play];
+        return;
+    }
+    NSInteger base = self.pendingIndex >= 0 ? [self.order indexOfObject:@(self.pendingIndex)] : self.orderPosition;
+    if (base == NSNotFound) base = self.orderPosition;
+    if (base > 0) {
+        [self goToIndex:[self.order[base - 1] integerValue]];
+    } else if (self.repeatMode == YMLibraryRepeatModeAll && self.queue.count > 1) {
+        [self goToIndex:[self.order.lastObject integerValue]];
+    } else {
+        [self seekToTime:0];
+        [self play];
+    }
+}
+
+- (void)itemDidPlayToEnd {
+    if (!self.active) return;
+    if (self.currentRow) [YMLibraryHelpers clearPlaybackPositionForURL:[NSURL fileURLWithPath:self.currentRow.path]];
+    if (self.repeatMode == YMLibraryRepeatModeOne) {
+        [self seekToTime:0];
+        [self play];
+        return;
+    }
+    NSInteger next = [self nextIndexWrapping:self.repeatMode == YMLibraryRepeatModeAll];
+    if (next >= 0 && next != self.index) {
+        [self goToIndex:next];
+    } else if (next == self.index && self.queue.count == 1 && self.repeatMode == YMLibraryRepeatModeAll) {
+        [self seekToTime:0];
+        [self play];
+    } else {
+        // End of the queue: stay open, paused at the end, position cleared.
+        [self.player pause];
+        [self updateNowPlaying];
+    }
+}
+
+#pragma mark - Loading an item
+
+- (void)loadItemAtIndex:(NSInteger)index playableURL:(NSURL *)playableURL autoplay:(BOOL)autoplay {
+    YMLibraryRow *row = self.queue[index];
+    AVPlayerItem *oldItem = self.player.currentItem;
+    if (oldItem) {
+        [oldItem removeObserver:self forKeyPath:@"status" context:kYMLibraryItemStatusContext];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:oldItem];
+    }
+    self.index = index;
+    self.currentRow = row;
+    NSInteger position = [self.order indexOfObject:@(index)];
+    if (position != NSNotFound) self.orderPosition = position;
+    self.convertingView.hidden = YES;
+
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playableURL];
+    [item addObserver:self forKeyPath:@"status" options:0 context:kYMLibraryItemStatusContext];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(itemDidPlayToEnd)
+                                                 name:AVPlayerItemDidPlayToEndTimeNotification object:item];
+    [self.player replaceCurrentItemWithPlayerItem:item];
+    self.lastObservedTime = 0;
+
+    double resume = [YMLibraryHelpers resumePositionForURL:[NSURL fileURLWithPath:row.path]];
+    if (resume > 0) {
+        [self.player seekToTime:CMTimeMakeWithSeconds(resume, 600)
+                toleranceBefore:CMTimeMakeWithSeconds(1, 600)
+                 toleranceAfter:CMTimeMakeWithSeconds(1, 600)];
+        self.lastObservedTime = resume;
+    }
+    [self loadMediaSelectionForItem:item];
+    [self refreshOverlay];
+    [self updateNowPlaying];
+    if (autoplay) [self play];
+}
+
+- (void)loadMediaSelectionForItem:(AVPlayerItem *)item {
+    __weak typeof(self) weakSelf = self;
+    [item.asset loadValuesAsynchronouslyForKeys:@[@"availableMediaCharacteristicsWithMediaSelectionOptions"] completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.active || strongSelf.player.currentItem != item) return;
+            [strongSelf applySubtitlePreferenceToItem:item];
+            [strongSelf rebuildMenu];
+        });
+    }];
+}
+
+- (AVMediaSelectionGroup *)legibleGroupForItem:(AVPlayerItem *)item {
+    return [item.asset mediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible];
+}
+
+- (void)applySubtitlePreferenceToItem:(AVPlayerItem *)item {
+    if (!self.subtitlePreference) return; // never touched: keep the system default
+    AVMediaSelectionGroup *group = [self legibleGroupForItem:item];
+    if (!group) return;
+    if (self.subtitlePreference.length == 0) {
+        [item selectMediaOption:nil inMediaSelectionGroup:group];
+        return;
+    }
+    for (AVMediaSelectionOption *option in group.options) {
+        NSString *tag = option.locale.languageCode ?: @"";
+        if ([tag isEqualToString:self.subtitlePreference] || [option.displayName isEqualToString:self.subtitlePreference]) {
+            [item selectMediaOption:option inMediaSelectionGroup:group];
+            return;
+        }
+    }
+}
+
+#pragma mark - Transport
+
+- (BOOL)isPlaying {
+    return self.player && self.player.timeControlStatus != AVPlayerTimeControlStatusPaused;
+}
+
+- (void)play {
+    if (!self.active || !self.player) return;
+    ymLibraryPlaybackSuppressed = NO;
+    YMLibraryActivatePlaybackSession();
+    [self.player playImmediatelyAtRate:self.playbackRate];
+}
+
+- (void)pause {
+    [self.player pause];
+    [self saveCurrentPosition];
+    [self updateNowPlaying];
+}
+
+- (void)togglePlayPause {
+    if ([self isPlaying]) [self pause];
+    else [self play];
+}
+
+- (void)seekToTime:(double)seconds {
+    if (!self.player) return;
+    double duration = CMTimeGetSeconds(self.player.currentItem.duration);
+    double target = MAX(seconds, 0);
+    if (duration > 0 && isfinite(duration)) target = MIN(target, duration);
+    BOOL wasPlaying = [self isPlaying];
+    __weak typeof(self) weakSelf = self;
+    [self.player seekToTime:CMTimeMakeWithSeconds(target, 600)
+            toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+          completionHandler:^(__unused BOOL finished) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.active) return;
+        strongSelf.lastObservedTime = target;
+        if (wasPlaying && strongSelf.player.rate == 0) [strongSelf play];
+        [strongSelf saveCurrentPosition];
+        [strongSelf updateNowPlaying];
+    }];
+}
+
+- (BOOL)seekByInterval:(CGFloat)delta {
+    if (!self.active || !self.player) return NO;
+    double current = CMTimeGetSeconds(self.player.currentTime);
+    if (!isfinite(current)) return NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self seekToTime:current + delta]; });
+    return YES;
+}
+
+- (void)setPlaybackRate:(float)rate {
+    self.playbackRate = MIN(MAX(rate, 0.5f), 2.0f);
+    [[NSUserDefaults standardUserDefaults] setFloat:self.playbackRate forKey:kYMLibraryPlaybackRateDefaultsKey];
+    if ([self isPlaying]) self.player.rate = self.playbackRate;
+    [self rebuildMenu];
+    [self updateNowPlaying];
+}
+
+#pragma mark - Position saving
+
+- (void)saveCurrentPosition {
+    if (!self.currentRow || !self.player.currentItem) return;
+    double position = CMTimeGetSeconds(self.player.currentTime);
+    double duration = CMTimeGetSeconds(self.player.currentItem.duration);
+    if (!isfinite(position) || !isfinite(duration)) return;
+    [YMLibraryHelpers savePlaybackPosition:position duration:duration
+                                    forURL:[NSURL fileURLWithPath:self.currentRow.path]];
+}
+
+#pragma mark - Player observers
+
+- (void)installPlayerObservers {
+    [self.player addObserver:self forKeyPath:@"rate" options:0 context:kYMLibraryRateContext];
+    [self.player addObserver:self forKeyPath:@"timeControlStatus" options:0 context:kYMLibraryTimeControlContext];
+    __weak typeof(self) weakSelf = self;
+    self.periodicObserver = [self.player addPeriodicTimeObserverForInterval:CMTimeMake(1, 1)
+                                                                      queue:dispatch_get_main_queue()
+                                                                 usingBlock:^(CMTime time) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.active) return;
+        double seconds = CMTimeGetSeconds(time);
+        if (!isfinite(seconds)) return;
+        // A jump the periodic tick cannot explain is a scrub in the system UI: resync Now Playing.
+        if (fabs(seconds - strongSelf.lastObservedTime) > 2.5 && strongSelf.lastObservedTime > 0) {
+            [strongSelf updateNowPlaying];
+            [strongSelf saveCurrentPosition];
+        }
+        strongSelf.lastObservedTime = seconds;
+        if (++strongSelf.saveTick >= 5) {
+            strongSelf.saveTick = 0;
+            [strongSelf saveCurrentPosition];
+        }
+    }];
+}
+
+- (void)removePlayerObservers {
+    if (self.periodicObserver) {
+        [self.player removeTimeObserver:self.periodicObserver];
+        self.periodicObserver = nil;
+    }
+    [self.player removeObserver:self forKeyPath:@"rate" context:kYMLibraryRateContext];
+    [self.player removeObserver:self forKeyPath:@"timeControlStatus" context:kYMLibraryTimeControlContext];
+    AVPlayerItem *item = self.player.currentItem;
+    if (item) {
+        [item removeObserver:self forKeyPath:@"status" context:kYMLibraryItemStatusContext];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:item];
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        });
+        return;
+    }
+    if (context == kYMLibraryRateContext) {
+        if (!self.active) return;
+        float rate = self.player.rate;
+        if (rate != 0) {
+            ymLibraryPlaybackSuppressed = NO;
+            // The system play button resets the rate to 1.0; the chosen speed wins.
+            if (rate == 1.0f && self.playbackRate != 1.0f) self.player.rate = self.playbackRate;
+        } else {
+            [self saveCurrentPosition];
+        }
+        [self updateNowPlaying];
+    } else if (context == kYMLibraryTimeControlContext) {
+        if (!self.active) return;
+        if (self.player.timeControlStatus == AVPlayerTimeControlStatusPaused) [self saveCurrentPosition];
+        [self updateNowPlaying];
+    } else if (context == kYMLibraryItemStatusContext) {
+        AVPlayerItem *item = object;
+        if (item.status == AVPlayerItemStatusReadyToPlay) {
+            [self applySubtitlePreferenceToItem:item];
+            [self rebuildMenu];
+            [self updateNowPlaying];
+        } else if (item.status == AVPlayerItemStatusFailed && self.active) {
+            NSLog(@"[YouMod][LibraryPlayer] item failed: %@", item.error);
+            [self presentConversionFailure:item.error.localizedDescription row:self.currentRow];
+        }
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
+}
+
+#pragma mark - Now Playing + remote commands
+
+- (NSString *)channelForRow:(YMLibraryRow *)row {
+    NSDictionary *metadata = [YMLibraryHelpers metadataForURL:[NSURL fileURLWithPath:row.path]];
+    NSString *channel = metadata[@"channel"] ?: metadata[@"author"];
+    if ([channel isKindOfClass:[NSString class]] && channel.length > 0) return channel;
+    // Fall back to an artist tag embedded in the file itself, when the muxer wrote one.
+    for (AVMetadataItem *item in self.player.currentItem.asset.commonMetadata) {
+        if ([item.commonKey isEqualToString:AVMetadataCommonKeyArtist]) {
+            NSString *artist = item.stringValue;
+            if (artist.length > 0) return artist;
+        }
+    }
+    return nil;
+}
+
+- (void)updateNowPlaying {
+    if (!self.active || !self.currentRow) return;
+    YMLibraryRow *row = self.currentRow;
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[MPMediaItemPropertyTitle] = row.title ?: @"";
+    if (![self.cachedArtworkPath isEqualToString:row.path]) self.cachedChannel = [self channelForRow:row];
+    if (self.cachedChannel) info[MPMediaItemPropertyArtist] = self.cachedChannel;
+    double duration = CMTimeGetSeconds(self.player.currentItem.duration);
+    if (duration > 0 && isfinite(duration)) info[MPMediaItemPropertyPlaybackDuration] = @(duration);
+    double elapsed = CMTimeGetSeconds(self.player.currentTime);
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(isfinite(elapsed) ? MAX(elapsed, 0) : 0);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = @(self.player.rate);
+    info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(self.playbackRate);
+    info[MPNowPlayingInfoPropertyIsLiveStream] = @NO;
+    info[MPNowPlayingInfoPropertyMediaType] = @(row.isAudio ? MPNowPlayingInfoMediaTypeAudio : MPNowPlayingInfoMediaTypeVideo);
+    info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = @(self.index);
+    info[MPNowPlayingInfoPropertyPlaybackQueueCount] = @(self.queue.count);
+    if (![self.cachedArtworkPath isEqualToString:row.path]) {
+        self.cachedArtworkPath = row.path;
+        UIImage *artwork = row.isAudio ? nil : row.thumbnail;
+        if (!artwork) {
+            NSData *sibling = [NSData dataWithContentsOfURL:[YMLibraryHelpers siblingThumbnailURL:[NSURL fileURLWithPath:row.path]]];
+            if (sibling) artwork = [UIImage imageWithData:sibling];
+        }
+        self.cachedArtwork = artwork
+            ? [[MPMediaItemArtwork alloc] initWithBoundsSize:artwork.size requestHandler:^UIImage * _Nonnull(CGSize size) { return artwork; }]
+            : nil;
+    }
+    if (self.cachedArtwork) info[MPMediaItemPropertyArtwork] = self.cachedArtwork;
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+    if (@available(iOS 13.0, *)) {
+        [MPNowPlayingInfoCenter defaultCenter].playbackState =
+            [self isPlaying] ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    }
+}
+
+// YouTube's own handlers for these commands stay registered and also fire; a delayed
+// pause keeps its player from joining in. Ours are removed again on teardown and the
+// previous enabled states restored (Player.x re-applies its skip remapping after us).
+- (void)installRemoteCommands {
+    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
+    __weak typeof(self) weakSelf = self;
+    void (^pauseYouTubeSoon)(void) = ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (weakSelf.active) [YouModCurrentPlayerViewController pause];
+        });
+    };
+    NSArray<NSArray *> *handlers = @[
+        @[center.playCommand, ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf play]; });
+            pauseYouTubeSoon();
+            return MPRemoteCommandHandlerStatusSuccess;
+        }],
+        @[center.pauseCommand, ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf pause]; });
+            return MPRemoteCommandHandlerStatusSuccess;
+        }],
+        @[center.togglePlayPauseCommand, ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf togglePlayPause]; });
+            pauseYouTubeSoon();
+            return MPRemoteCommandHandlerStatusSuccess;
+        }],
+        @[center.nextTrackCommand, ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf playNext]; });
+            pauseYouTubeSoon();
+            return MPRemoteCommandHandlerStatusSuccess;
+        }],
+        @[center.previousTrackCommand, ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf playPrevious]; });
+            pauseYouTubeSoon();
+            return MPRemoteCommandHandlerStatusSuccess;
+        }],
+        @[center.changePlaybackPositionCommand, ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+            double target = [(MPChangePlaybackPositionCommandEvent *)event positionTime];
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf seekToTime:target]; });
+            return MPRemoteCommandHandlerStatusSuccess;
+        }],
+    ];
+    for (NSArray *pair in handlers) {
+        MPRemoteCommand *command = pair[0];
+        YMLibraryRemoteHandler handler = pair[1];
+        [self.savedCommandStates addObject:@[command, @(command.enabled)]];
+        id token = [command addTargetWithHandler:handler];
+        if (token) [self.remoteTargets addObject:@[command, token]];
+        command.enabled = YES;
+    }
+    // Skip back/forward keep Player.x's handlers; seekByInterval: routes them to us while active.
+    for (MPRemoteCommand *command in @[center.skipBackwardCommand, center.skipForwardCommand]) {
+        [self.savedCommandStates addObject:@[command, @(command.enabled)]];
+        command.enabled = YES;
+    }
+}
+
+- (void)removeRemoteCommands {
+    for (NSArray *pair in self.remoteTargets) {
+        [(MPRemoteCommand *)pair[0] removeTarget:pair[1]];
+    }
+    [self.remoteTargets removeAllObjects];
+    for (NSArray *pair in self.savedCommandStates) {
+        [(MPRemoteCommand *)pair[0] setEnabled:[pair[1] boolValue]];
+    }
+    [self.savedCommandStates removeAllObjects];
+    // Re-apply the main player's skip/previous/next configuration over the restored states.
+    [YouModRemoteSkipCommands configure];
+}
+
+#pragma mark - Interruptions and route changes
+
+- (void)installInterruptionObservers {
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(audioSessionInterrupted:) name:AVAudioSessionInterruptionNotification object:nil];
+    [center addObserver:self selector:@selector(audioRouteChanged:) name:AVAudioSessionRouteChangeNotification object:nil];
+}
+
+- (void)removeInterruptionObservers {
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center removeObserver:self name:AVAudioSessionInterruptionNotification object:nil];
+    [center removeObserver:self name:AVAudioSessionRouteChangeNotification object:nil];
+}
+
+- (void)audioSessionInterrupted:(NSNotification *)note {
+    if (!self.active) return;
+    AVAudioSessionInterruptionType type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        self.wasPlayingBeforeInterruption = [self isPlaying];
+        // Keep the background keep-alive from resurrecting playback during a call.
+        ymLibraryPlaybackSuppressed = YES;
+        [self.player pause];
+        [self saveCurrentPosition];
+        [self updateNowPlaying];
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        AVAudioSessionInterruptionOptions options = [note.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+        BOOL shouldResume = (options & AVAudioSessionInterruptionOptionShouldResume) != 0;
+        if (shouldResume && self.wasPlayingBeforeInterruption) {
+            [self play]; // clears the suppression flag and reactivates the session
+        } else {
+            ymLibraryPlaybackSuppressed = NO;
+        }
+        self.wasPlayingBeforeInterruption = NO;
+    }
+}
+
+- (void)audioRouteChanged:(NSNotification *)note {
+    if (!self.active) return;
+    AVAudioSessionRouteChangeReason reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+    if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable && [self isPlaying]) {
+        // Headphones/Bluetooth went away: pause instead of blasting from the speaker,
+        // and keep the background keep-alive from restarting it.
+        ymLibraryPlaybackSuppressed = YES;
+        [self.player pause];
+        [self saveCurrentPosition];
+        [self updateNowPlaying];
+    }
+}
+
+#pragma mark - Overlay UI
+
+- (UIButton *)overlayButtonWithSymbol:(NSString *)symbol label:(NSString *)label action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbol withConfiguration:config] forState:UIControlStateNormal];
+    button.tintColor = [UIColor whiteColor];
+    button.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    button.layer.cornerRadius = 19;
+    button.accessibilityLabel = label;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.widthAnchor constraintEqualToConstant:38].active = YES;
+    [button.heightAnchor constraintEqualToConstant:38].active = YES;
+    return button;
+}
+
+- (void)buildOverlay {
+    UIView *overlay = self.playerVC.contentOverlayView;
+    if (!overlay) return;
+    self.previousButton = [self overlayButtonWithSymbol:@"backward.end.fill"
+                                                  label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_PREVIOUS" fallback:@"Previous"]
+                                                 action:@selector(previousTapped)];
+    self.nextButton = [self overlayButtonWithSymbol:@"forward.end.fill"
+                                              label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_NEXT" fallback:@"Next"]
+                                             action:@selector(nextTapped)];
+    self.shuffleButton = [self overlayButtonWithSymbol:@"shuffle"
+                                                 label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SHUFFLE" fallback:@"Shuffle"]
+                                                action:@selector(shuffleTapped)];
+    self.repeatButton = [self overlayButtonWithSymbol:@"repeat"
+                                                label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_REPEAT" fallback:@"Repeat"]
+                                               action:@selector(repeatTapped)];
+    self.menuButton = [self overlayButtonWithSymbol:@"ellipsis"
+                                              label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_MENU" fallback:@"Playback options"]
+                                             action:@selector(menuTapped)];
+    self.menuButton.showsMenuAsPrimaryAction = YES;
+
+    self.overlayBar = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.previousButton, self.nextButton, self.shuffleButton, self.repeatButton, self.menuButton]];
+    self.overlayBar.axis = UILayoutConstraintAxisHorizontal;
+    self.overlayBar.spacing = 8;
+    self.overlayBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:self.overlayBar];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.overlayBar.topAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.topAnchor constant:8],
+        [self.overlayBar.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-12],
+    ]];
+
+    // Conversion spinner pill, centered.
+    self.convertingView = [UIView new];
+    self.convertingView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    self.convertingView.layer.cornerRadius = 14;
+    self.convertingView.hidden = YES;
+    self.convertingView.translatesAutoresizingMaskIntoConstraints = NO;
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.color = [UIColor whiteColor];
+    [spinner startAnimating];
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *convertingLabel = [UILabel new];
+    convertingLabel.text = LOC(@"LIBRARY_CONVERTING");
+    convertingLabel.textColor = [UIColor whiteColor];
+    convertingLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    convertingLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.convertingView addSubview:spinner];
+    [self.convertingView addSubview:convertingLabel];
+    [overlay addSubview:self.convertingView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.convertingView.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
+        [self.convertingView.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor],
+        [spinner.leadingAnchor constraintEqualToAnchor:self.convertingView.leadingAnchor constant:14],
+        [spinner.centerYAnchor constraintEqualToAnchor:self.convertingView.centerYAnchor],
+        [convertingLabel.leadingAnchor constraintEqualToAnchor:spinner.trailingAnchor constant:10],
+        [convertingLabel.trailingAnchor constraintEqualToAnchor:self.convertingView.trailingAnchor constant:-14],
+        [convertingLabel.topAnchor constraintEqualToAnchor:self.convertingView.topAnchor constant:12],
+        [convertingLabel.bottomAnchor constraintEqualToAnchor:self.convertingView.bottomAnchor constant:-12],
+    ]];
+
+    // Audio files get artwork + title instead of a black screen.
+    self.audioArtworkView = [UIImageView new];
+    self.audioArtworkView.contentMode = UIViewContentModeScaleAspectFit;
+    self.audioArtworkView.layer.cornerRadius = 12;
+    self.audioArtworkView.clipsToBounds = YES;
+    self.audioArtworkView.hidden = YES;
+    self.audioArtworkView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.audioTitleLabel = [UILabel new];
+    self.audioTitleLabel.textColor = [UIColor whiteColor];
+    self.audioTitleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    self.audioTitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.audioTitleLabel.numberOfLines = 2;
+    self.audioTitleLabel.hidden = YES;
+    self.audioTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:self.audioArtworkView];
+    [overlay addSubview:self.audioTitleLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.audioArtworkView.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
+        [self.audioArtworkView.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor constant:-30],
+        [self.audioArtworkView.widthAnchor constraintEqualToConstant:220],
+        [self.audioArtworkView.heightAnchor constraintEqualToConstant:220],
+        [self.audioTitleLabel.topAnchor constraintEqualToAnchor:self.audioArtworkView.bottomAnchor constant:16],
+        [self.audioTitleLabel.leadingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.leadingAnchor constant:24],
+        [self.audioTitleLabel.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-24],
+    ]];
+    [self pokeOverlay];
+}
+
+// Overlay dims after a few idle seconds so it does not sit on the video; any tap restores it.
+- (void)pokeOverlay {
+    self.overlayBar.alpha = 1.0;
+    [self.overlayFadeTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.overlayFadeTimer = [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:NO block:^(__unused NSTimer *timer) {
+        [UIView animateWithDuration:0.4 animations:^{ weakSelf.overlayBar.alpha = 0.35; }];
+    }];
+}
+
+- (void)refreshOverlay {
+    if (!self.overlayBar) return;
+    UIColor *accent = [YMHelpers accentColor];
+    UIColor *dim = [UIColor colorWithWhite:1 alpha:0.65];
+    self.shuffleButton.tintColor = self.shuffle ? accent : dim;
+    self.shuffleButton.accessibilityValue = self.shuffle
+        ? [YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_ON" fallback:@"On"]
+        : [YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_OFF" fallback:@"Off"];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    NSString *repeatSymbol = self.repeatMode == YMLibraryRepeatModeOne ? @"repeat.1" : @"repeat";
+    [self.repeatButton setImage:[UIImage systemImageNamed:repeatSymbol withConfiguration:config] forState:UIControlStateNormal];
+    self.repeatButton.tintColor = self.repeatMode == YMLibraryRepeatModeOff ? dim : accent;
+    self.repeatButton.accessibilityValue = self.repeatMode == YMLibraryRepeatModeOne
+        ? [YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_REPEAT_ONE" fallback:@"One"]
+        : self.repeatMode == YMLibraryRepeatModeAll
+            ? [YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_REPEAT_ALL" fallback:@"All"]
+            : [YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_OFF" fallback:@"Off"];
+    BOOL hasNext = self.orderPosition + 1 < (NSInteger)self.order.count || self.repeatMode == YMLibraryRepeatModeAll;
+    self.nextButton.enabled = hasNext;
+    self.nextButton.alpha = hasNext ? 1.0 : 0.4;
+    BOOL audio = self.currentRow.isAudio;
+    self.audioArtworkView.hidden = !audio;
+    self.audioTitleLabel.hidden = !audio;
+    if (audio) {
+        UIImage *artwork = nil;
+        NSData *sibling = [NSData dataWithContentsOfURL:[YMLibraryHelpers siblingThumbnailURL:[NSURL fileURLWithPath:self.currentRow.path]]];
+        if (sibling) artwork = [UIImage imageWithData:sibling];
+        self.audioArtworkView.image = artwork ?: self.currentRow.thumbnail;
+        self.audioArtworkView.tintColor = artwork ? nil : [UIColor whiteColor];
+        self.audioTitleLabel.text = self.currentRow.title;
+    }
+    [self rebuildMenu];
+    [self pokeOverlay];
+}
+
+- (void)previousTapped {
+    [self pokeOverlay];
+    [self playPrevious];
+}
+
+- (void)nextTapped {
+    [self pokeOverlay];
+    [self playNext];
+}
+
+- (void)shuffleTapped {
+    self.shuffle = !self.shuffle;
+    [self rebuildOrderKeepingCurrent];
+    [self refreshOverlay];
+}
+
+- (void)repeatTapped {
+    self.repeatMode = (YMLibraryRepeatMode)((self.repeatMode + 1) % 3);
+    [self refreshOverlay];
+}
+
+- (void)menuTapped {
+    [self pokeOverlay];
+    [self rebuildMenu];
+}
+
+// The system player UI does not reliably offer speed/subtitle selection for local
+// files, so both live in this menu. Speed persists across queue tracks (and launches).
+- (void)rebuildMenu {
+    if (!self.menuButton) return;
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *speedActions = [NSMutableArray array];
+    for (NSNumber *rateNumber in @[@0.5, @0.75, @1.0, @1.25, @1.5, @1.75, @2.0]) {
+        float rate = rateNumber.floatValue;
+        NSString *title = [NSString stringWithFormat:@"%@×",
+            rate == 1.0f ? @"1" : [NSString stringWithFormat:@"%g", rate]];
+        UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__unused UIAction *action) {
+            [weakSelf setPlaybackRate:rate];
+            [weakSelf pokeOverlay];
+        }];
+        action.state = fabsf(self.playbackRate - rate) < 0.01f ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [speedActions addObject:action];
+    }
+    UIMenu *speedMenu = [UIMenu menuWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SPEED" fallback:@"Playback speed"]
+                                        image:[UIImage systemImageNamed:@"speedometer"]
+                                   identifier:nil
+                                      options:0
+                                     children:speedActions];
+
+    NSMutableArray<UIMenuElement *> *subtitleActions = [NSMutableArray array];
+    AVPlayerItem *item = self.player.currentItem;
+    AVMediaSelectionGroup *group = item ? [self legibleGroupForItem:item] : nil;
+    if (group.options.count > 0) {
+        AVMediaSelectionOption *selected = [item selectedMediaOptionInMediaSelectionGroup:group];
+        UIAction *offAction = [UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SUBTITLES_OFF" fallback:@"Off"]
+                                                  image:nil identifier:nil handler:^(__unused UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.subtitlePreference = @"";
+            [strongSelf.player.currentItem selectMediaOption:nil
+                                       inMediaSelectionGroup:[strongSelf legibleGroupForItem:strongSelf.player.currentItem]];
+            [strongSelf rebuildMenu];
+            [strongSelf pokeOverlay];
+        }];
+        offAction.state = selected == nil ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [subtitleActions addObject:offAction];
+        for (AVMediaSelectionOption *option in group.options) {
+            UIAction *action = [UIAction actionWithTitle:option.displayName ?: @""
+                                                   image:nil identifier:nil handler:^(__unused UIAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.subtitlePreference = option.locale.languageCode ?: option.displayName;
+                [strongSelf.player.currentItem selectMediaOption:option
+                                           inMediaSelectionGroup:[strongSelf legibleGroupForItem:strongSelf.player.currentItem]];
+                [strongSelf rebuildMenu];
+                [strongSelf pokeOverlay];
+            }];
+            action.state = option == selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [subtitleActions addObject:action];
+        }
+    } else {
+        UIAction *noneAction = [UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_NO_SUBTITLES" fallback:@"No subtitles"]
+                                                   image:nil identifier:nil handler:^(__unused UIAction *action) {}];
+        noneAction.attributes = UIMenuElementAttributesDisabled;
+        [subtitleActions addObject:noneAction];
+    }
+    UIMenu *subtitleMenu = [UIMenu menuWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SUBTITLES" fallback:@"Subtitles"]
+                                           image:[UIImage systemImageNamed:@"captions.bubble"]
+                                      identifier:nil
+                                         options:0
+                                        children:subtitleActions];
+    self.menuButton.menu = [UIMenu menuWithTitle:@"" children:@[speedMenu, subtitleMenu]];
+}
+
+@end
+
+BOOL YouModLibraryPlayerRemoteActive(void) {
+    return [YMLibraryPlayerController sharedController].active;
+}
+
+BOOL YouModLibrarySeekByInterval(CGFloat delta) {
+    return [[YMLibraryPlayerController sharedController] seekByInterval:delta];
+}
+
 
 #pragma mark - Pull-to-refresh control
 
@@ -1273,6 +2392,9 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self scrollToSelectedTypeAnimated:YES];
+    // Watched-progress bars may have moved while the player was open.
+    NSArray<NSIndexPath *> *visible = [self.collectionView indexPathsForVisibleItems];
+    if (visible.count > 0) [self.collectionView reloadItemsAtIndexPaths:visible];
 }
 
 - (void)updateHeaderVisibility {
@@ -2092,6 +3214,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
     cell.thumbnailImageView.contentMode = (row.isAudio || row.isPlaylist) ? UIViewContentModeCenter : UIViewContentModeScaleAspectFill;
     cell.thumbnailImageView.image = row.thumbnail;
     cell.thumbnailImageView.tintColor = (row.isAudio || row.isPlaylist) ? [UIColor secondaryLabelColor] : nil;
+    [cell setWatchProgress:row.isPlaylist ? 0 : [YMLibraryHelpers watchProgressForURL:[NSURL fileURLWithPath:row.path]]];
     cell.menuButton.hidden = row.isPlaylist || self.isSelectionMode;
     cell.lockButton.hidden = !row.isPlaylist || self.isSelectionMode;
     if (row.isPlaylist) {
@@ -2172,42 +3295,25 @@ static UIView *YMFindView(UIView *root, Class cls) {
     [self playLibraryFileAtURL:fileURL row:row];
 }
 
-// Tap = play inside the app. Downloads are often mkv/mka (best-quality
-// VP9/AV1/Opus), which AVPlayer cannot open; those are converted once into a
-// cached mp4/m4a and played with the library player. Sharing stays in the
+// Tap = play inside the app, with the currently displayed list (minus playlist
+// rows; an open playlist's contents are already the rows) as the playback queue.
+// Downloads are often mkv/mka (best-quality VP9/AV1/Opus), which AVPlayer cannot
+// open; those are converted once into a cached mp4/m4a. Sharing stays in the
 // ellipsis menu.
 - (void)playLibraryFileAtURL:(NSURL *)fileURL row:(YMLibraryRow *)row {
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
-    // The deprecated isPlayable flag reports NO for playable m4a audio, so decide from the
-    // tracks the asset exposes: m4a/AAC has an audio track, mka/mkv containers expose none.
-    BOOL playable = [asset tracksWithMediaType:AVMediaTypeVideo].count > 0
-                 || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
-    if (playable) {
-        [self presentLibraryPlayerForURL:fileURL];
-        return;
+    NSMutableArray<YMLibraryRow *> *queue = [NSMutableArray array];
+    NSInteger index = -1;
+    for (YMLibraryRow *candidate in self.rows) {
+        if (candidate.isPlaylist) continue;
+        if (candidate == row) index = (NSInteger)queue.count;
+        [queue addObject:candidate];
     }
+    if (index < 0) { queue = [@[row] mutableCopy]; index = 0; }
 
-    // Cached conversion, keyed by name+size+mtime so a re-download reconverts.
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil];
-    NSString *cacheKey = [NSString stringWithFormat:@"%@-%llu-%lld",
-        fileURL.lastPathComponent.stringByDeletingPathExtension,
-        [attrs[NSFileSize] unsignedLongLongValue],
-        (long long)[attrs[NSFileModificationDate] timeIntervalSince1970]];
-    NSURL *cacheDir = [[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory
-                                                               inDomains:NSUserDomainMask] firstObject]
-                       URLByAppendingPathComponent:@"YouModPlaybackCache" isDirectory:YES];
-    [[NSFileManager defaultManager] createDirectoryAtURL:cacheDir
-                             withIntermediateDirectories:YES attributes:nil error:nil];
-    NSURL *convertedURL = [cacheDir URLByAppendingPathComponent:
-        [cacheKey stringByAppendingPathExtension:row.isAudio ? @"m4a" : @"mp4"]];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]) {
-        AVURLAsset *cached = [AVURLAsset URLAssetWithURL:convertedURL options:nil];
-        if ([cached tracksWithMediaType:AVMediaTypeVideo].count > 0
-            || [cached tracksWithMediaType:AVMediaTypeAudio].count > 0) {
-            [self presentLibraryPlayerForURL:convertedURL];
-            return;
-        }
-        [[NSFileManager defaultManager] removeItemAtURL:convertedURL error:nil];
+    NSURL *readyURL = [YMLibraryPlayerController readyPlayableURLForRow:row];
+    if (readyURL) {
+        [[YMLibraryPlayerController sharedController] startWithQueue:queue index:index playableURL:readyURL presenter:self];
+        return;
     }
 
     UIAlertController *progress = [UIAlertController alertControllerWithTitle:LOC(@"LIBRARY_CONVERTING")
@@ -2225,55 +3331,27 @@ static UIView *YMFindView(UIView *root, Class cls) {
     [self presentViewController:progress animated:YES completion:nil];
 
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *failure = nil;
-        BOOL ok = YMFFmpegConvertForPlayback(fileURL, convertedURL, &failure);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            [progress dismissViewControllerAnimated:YES completion:^{
-                if (!strongSelf) return;
-                if (ok) {
-                    [strongSelf presentLibraryPlayerForURL:convertedURL];
-                } else {
-                    UIAlertController *alert = [UIAlertController
-                        alertControllerWithTitle:LOC(@"LIBRARY_PLAYBACK_FAILED")
-                                         message:failure
-                                  preferredStyle:UIAlertControllerStyleAlert];
-                    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_SHARE")
-                                                               style:UIAlertActionStyleDefault
-                                                             handler:^(__unused UIAlertAction *action) {
-                        YouModShareItem(fileURL, strongSelf, nil);
-                    }]];
-                    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
-                                                               style:UIAlertActionStyleCancel handler:nil]];
-                    [strongSelf presentViewController:alert animated:YES completion:nil];
-                }
-            }];
-        });
-    });
-}
-
-- (void)presentLibraryPlayerForURL:(NSURL *)fileURL {
-    // Stop everything else that is playing (YouTube's player and any AVPlayer) so it doesn't mix with the opened file.
-    YouModPauseAllPlayers();
-    AVPlayerViewController *playerVC = [AVPlayerViewController new];
-    playerVC.allowsPictureInPicturePlayback = YES;
-    playerVC.entersFullScreenWhenPlaybackBegins = YES;
-    AVPlayer *player = [AVPlayer playerWithURL:fileURL];
-    // Keep video files playing (audio continues) when the app is backgrounded or the screen locks.
-    player.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible;
-    playerVC.player = player;
-    playerVC.delegate = [YMLibraryPlayerPiPDelegate sharedDelegate];
-    ymLibraryPlayerVC = playerVC;
-    ymLibraryPlayer = player;
-    ymLibraryPlayerDetached = NO;
-    ymLibraryPiPActive = NO;
-    YMLibraryInstallBackgroundObservers();
-    YMLibraryActivatePlaybackSession();
-    [self presentViewController:playerVC animated:YES completion:^{
-        // Pausing YouTube's player above can make YouTube release the audio session; take it back.
-        YMLibraryActivatePlaybackSession();
-        [player play];
+    [YMLibraryPlayerController convertRow:row completion:^(NSURL *convertedURL, NSString *failure) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [progress dismissViewControllerAnimated:YES completion:^{
+            if (!strongSelf) return;
+            if (convertedURL) {
+                [[YMLibraryPlayerController sharedController] startWithQueue:queue index:index playableURL:convertedURL presenter:strongSelf];
+            } else {
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:LOC(@"LIBRARY_PLAYBACK_FAILED")
+                                     message:failure
+                              preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_SHARE")
+                                                           style:UIAlertActionStyleDefault
+                                                         handler:^(__unused UIAlertAction *action) {
+                    YouModShareItem(fileURL, strongSelf, nil);
+                }]];
+                [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+                                                           style:UIAlertActionStyleCancel handler:nil]];
+                [strongSelf presentViewController:alert animated:YES completion:nil];
+            }
+        }];
     }];
 }
 
