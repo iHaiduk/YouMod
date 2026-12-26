@@ -652,6 +652,9 @@ NSString *YouModGlobalAuthHeader = nil;
 }
 
 + (void)handleDownloadButtonForView:(_ASDisplayView *)view {
+    // On a playlist page this button is the Premium-gated playlist
+    // download; ours queues the whole playlist instead.
+    if (YMPlaylistDownloadHandleButton(view)) return;
     UIViewController *presenter = view._viewControllerForAncestor;
     YouModDownloadParentResponder = [presenter valueForKey:@"_parentResponder"];
     [self showDownloadManagerForPlayer:YouModCurrentPlayerViewController presenter:presenter sender:view isShorts:NO];

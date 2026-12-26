@@ -339,6 +339,8 @@
 #define DualCaptionPosition @"YouModDualCaptionPosition"
 // 0 = no background, 1 = translucent (default), 2 = dark
 #define DualCaptionBackground @"YouModDualCaptionBackground"
+// Translation row explicitly off in the player menu (original row stays)
+#define DualCaptionTranslationOff @"YouModDualCaptionTranslationOff"
 // Keep downloads running while the app is backgrounded (BackgroundDownload.x)
 #define BackgroundDownload @"YouModBackgroundDownload"
 // 0 = compatible MP4/M4A (H.264+AAC, plays immediately, default), 1 = maximum quality MKV/MKA (VP9/AV1+Opus)
@@ -1004,6 +1006,13 @@ extern void YMDownloadQueueAdd(NSString *videoID, NSString *title, NSString *cha
                                YMDownloadDestination destination, BOOL isShorts, NSDictionary *preference,
                                NSArray<YMFormat *> *audios, NSArray<YMCaptionTrack *> *captions, BOOL fromPlayer);
 extern NSDictionary *YMDownloadQueuePreference(YMFormat *video, YMFormat *audio, BOOL audioOnly);
+// Whole-playlist download (PlaylistDownload.x collects, DownloadQueue.x enqueues).
+// videos: dictionaries with videoID and optional title/channel/thumbnailURL.
+// complete=NO when only on-screen videos could be collected.
+extern void YMDownloadQueueAddPlaylist(NSArray<NSDictionary *> *videos, NSString *playlistName,
+                                       BOOL complete, UIViewController *presenter);
+// Native offline button on a playlist page: starts playlist download, returns YES.
+extern BOOL YMPlaylistDownloadHandleButton(UIView *view);
 extern NSUInteger YMDownloadQueueCount(void);
 extern void YMDownloadQueuePresent(UIViewController *presenter);
 // Snapshot for the library's active-downloads section. Each entry:

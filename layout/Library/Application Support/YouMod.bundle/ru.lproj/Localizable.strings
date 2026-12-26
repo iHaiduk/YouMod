@@ -1002,3 +1002,23 @@
 "DUAL_CAPTIONS_TRANSCRIPT" = "Показать транскрипт";
 "LIBRARY_CONVERTING" = "Готовим к воспроизведению…";
 "LIBRARY_PLAYBACK_FAILED" = "Не удалось подготовить файл к воспроизведению в приложении";
+/* Playlist download */
+"PLAYLIST_DOWNLOAD" = "Скачать плейлист";
+"PLAYLIST_DOWNLOAD_LOADING" = "Загружаю плейлист…";
+"PLAYLIST_DOWNLOAD_EMPTY" = "Видео не найдены. Прокрутите плейлист, чтобы видео загрузились, и попробуйте ещё раз.";
+"PLAYLIST_DOWNLOAD_NAME" = "Плейлист";
+"PLAYLIST_DOWNLOAD_WATCH_LATER" = "Смотреть позже";
+"PLAYLIST_DOWNLOAD_LIKED" = "Понравившиеся";
+"PLAYLIST_DOWNLOAD_CONFIRM" = "Скачать %ld видео из «%@»? %ld уже скачанных или в очереди будут пропущены.";
+"PLAYLIST_DOWNLOAD_PARTIAL" = "Найдены только видео, загруженные на экране. Сначала прокрутите плейлист до конца, чтобы загрузились остальные.";
+"PLAYLIST_DOWNLOAD_WIFI" = "Включено скачивание только по Wi-Fi: очередь будет ждать Wi-Fi.";
+"PLAYLIST_DOWNLOAD_QUEUED" = "%@: %ld видео добавлено в очередь скачивания, %ld пропущено";
+"PLAYLIST_DOWNLOAD_ALL_SKIPPED" = "%@: скачивать нечего, %ld уже скачано или в очереди";
+"PLAYLIST_DOWNLOAD_SUMMARY" = "%@: скачано %ld, пропущено %ld, ошибок %ld";
+"DUAL_CAPTIONS_HINT" = "Оригинал + перевод показываются одновременно. Выберите по одному в каждой секции.";
+"DUAL_CAPTIONS_ORIGINAL_SECTION" = "Оригинал (родные субтитры)";
+"DUAL_CAPTIONS_TRANSLATION_SECTION" = "Перевод (второй ряд)";
+"DUAL_CAPTIONS_STYLE_SECTION" = "Стиль второго ряда";
+"DUAL_CAPTIONS_ON" = "Вкл";
+"DUAL_CAPTIONS_OFF" = "Выкл";
+"DUAL_CAPTIONS_NO_TRACKS" = "У этого видео нет субтитровых дорожек";

@@ -87,6 +87,8 @@ typedef NS_ENUM(NSInteger, YMQueueState) { YMQueueStateQueued, YMQueueStateRunni
 @property (nonatomic, assign) int autoRetries;          // automatic restarts used after a failed download
 @property (nonatomic, copy) NSString *stage;            // "Preparing…" / "Downloading"
 @property (nonatomic, assign) BOOL wifiBypass;   // user tapped "Download now" while waiting for Wi-Fi
+@property (nonatomic, copy) NSString *libraryPlaylistID;   // playlist-download batch: library playlist to file into
+@property (nonatomic, copy) NSString *batchID;             // playlist-download batch for the final summary
 @end
 @implementation YMQueueJob @end
 
@@ -144,6 +146,71 @@ static NSURL *YMBestThumbnail(id playerData) {
     return best ? [NSURL URLWithString:best] : nil;
 }
 
+#pragma mark - Playlist batches
+
+// A playlist download is a batch of ordinary queue jobs sharing a batchID
+// and a library playlist. Batch state is persisted so the final summary
+// survives an app restart along with the jobs.
+static NSString * const kYMBatchesKey = @"YMDownloadPlaylistBatches";
+
+static NSMutableDictionary *YMBatches(void) {
+    NSDictionary *stored = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kYMBatchesKey];
+    NSMutableDictionary *batches = [NSMutableDictionary dictionary];
+    for (NSString *key in stored) {
+        if ([stored[key] isKindOfClass:[NSDictionary class]])
+            batches[key] = [stored[key] mutableCopy];
+    }
+    return batches;
+}
+
+static void YMSaveBatches(NSDictionary *batches) {
+    if (batches.count) [[NSUserDefaults standardUserDefaults] setObject:batches forKey:kYMBatchesKey];
+    else [[NSUserDefaults standardUserDefaults] removeObjectForKey:kYMBatchesKey];
+}
+
+// Files the downloaded video into the batch's library playlist.
+static void YMAssignToLibraryPlaylist(NSString *videoID, NSString *libraryPlaylistID) {
+    if (!videoID.length || !libraryPlaylistID.length) return;
+    NSString *tag = [NSString stringWithFormat:@"v [%@]", videoID];
+    for (NSURL *url in [YMDownloadHelpers existingDownloadsForFileName:tag]) {
+        NSMutableDictionary *metadata = [[YMLibraryHelpers metadataForURL:url] mutableCopy];
+        // Never pull a file out of a locked (private) library playlist
+        // into a public one as a side effect of a playlist download.
+        NSString *currentID = [metadata[@"playlists"] firstObject];
+        BOOL locked = NO;
+        for (NSDictionary *playlist in [YMLibraryHelpers playlists])
+            if ([playlist[@"id"] isEqualToString:currentID]) locked = [YMLibraryHelpers playlistLocked:playlist];
+        if (locked) continue;
+        metadata[@"playlists"] = @[libraryPlaylistID];
+        [YMLibraryHelpers setMetadataForURL:url entry:metadata];
+    }
+}
+
+// Terminal outcome for one batch job; shows the summary when the batch ends.
+static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
+    if (!job.batchID.length) return;
+    NSMutableDictionary *batches = YMBatches();
+    NSMutableDictionary *batch = batches[job.batchID];
+    if (!batch) return;
+    NSMutableArray *pending = [batch[@"pending"] mutableCopy] ?: [NSMutableArray array];
+    if (![pending containsObject:job.videoID]) return;
+    [pending removeObject:job.videoID];
+    batch[@"pending"] = pending;
+    NSString *counter = success ? @"done" : @"failed";
+    batch[counter] = @([batch[counter] integerValue] + 1);
+    if (pending.count > 0) { YMSaveBatches(batches); return; }
+    NSString *name = batch[@"name"] ?: @"";
+    NSInteger done = [batch[@"done"] integerValue];
+    NSInteger failed = [batch[@"failed"] integerValue];
+    NSInteger skipped = [batch[@"skipped"] integerValue];
+    [batches removeObjectForKey:job.batchID];
+    YMSaveBatches(batches);
+    NSString *format = YMQLoc(@"PLAYLIST_DOWNLOAD_SUMMARY",
+        @"%@: %ld downloaded, %ld skipped, %ld failed");
+    NSString *message = [NSString stringWithFormat:format, name, (long)done, (long)skipped, (long)failed];
+    if (failed > 0) YouModSendError(message); else YouModSendSuccess(message);
+}
+
 #pragma mark - Manager
 
 @interface YMDownloadQueueManager : NSObject
@@ -152,6 +219,7 @@ static NSURL *YMBestThumbnail(id playerData) {
 @property (nonatomic, strong) YMQueueJob *running;
 @property (nonatomic, assign) BOOL wifiPollScheduled;
 @property (nonatomic, assign) BOOL lastWaitingForWiFi;
+@property (nonatomic, assign) NSInteger bulkDepth;   // playlist enqueue: one persist+notify at the end
 + (instancetype)shared;
 - (BOOL)isPending:(NSString *)videoID;
 - (void)addJob:(YMQueueJob *)job;
@@ -162,6 +230,8 @@ static NSURL *YMBestThumbnail(id playerData) {
 - (void)downloadNowJob:(YMQueueJob *)job;
 - (void)clearFinished;
 - (void)setPaused:(BOOL)paused;
+- (void)changed;
+- (void)pump;
 @end
 
 @implementation YMDownloadQueueManager
@@ -180,6 +250,7 @@ static NSURL *YMBestThumbnail(id playerData) {
 }
 
 - (void)changed {
+    if (self.bulkDepth > 0) return;
     [self persistJobs];
     [[NSNotificationCenter defaultCenter] postNotificationName:kYMQueueChanged object:nil];
 }
@@ -206,6 +277,7 @@ static NSURL *YMBestThumbnail(id playerData) {
             @"destination": @(j.destination), @"isShorts": @(j.isShorts),
             @"preference": j.preference ?: @{}, @"audioKeys": j.audioKeys ?: @[],
             @"captions": captions, @"state": @(j.state), @"error": j.error ?: @"", @"wifiBypass": @(j.wifiBypass),
+            @"libraryPlaylistID": j.libraryPlaylistID ?: @"", @"batchID": j.batchID ?: @"",
         }];
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -244,6 +316,10 @@ static NSURL *YMBestThumbnail(id playerData) {
         if (job.state == YMQueueStateFailed && [entry[@"error"] isKindOfClass:[NSString class]] && [entry[@"error"] length])
             job.error = entry[@"error"];
         job.wifiBypass = [entry[@"wifiBypass"] boolValue];
+        if ([entry[@"libraryPlaylistID"] isKindOfClass:[NSString class]] && [entry[@"libraryPlaylistID"] length])
+            job.libraryPlaylistID = entry[@"libraryPlaylistID"];
+        if ([entry[@"batchID"] isKindOfClass:[NSString class]] && [entry[@"batchID"] length])
+            job.batchID = entry[@"batchID"];
         [self.jobs addObject:job];
     }
     if (self.jobs.count == 0) return;
@@ -287,6 +363,8 @@ static NSURL *YMBestThumbnail(id playerData) {
 
 - (void)removeJob:(YMQueueJob *)job {
     BOOL wasRunning = job == self.running;
+    if (job.state == YMQueueStateQueued || job.state == YMQueueStateRunning)
+        YMBatchJobFinished(job, NO);
     [self.jobs removeObject:job];
     if (wasRunning) {
         // May still be preparing, with no download to report back, so free the slot here.
@@ -300,6 +378,19 @@ static NSURL *YMBestThumbnail(id playerData) {
 
 - (void)retryJob:(YMQueueJob *)job {
     if (job.state != YMQueueStateFailed && job.state != YMQueueStateCancelled) return;
+    // A retried playlist job counts in its batch again (while the batch
+    // is still running; a shown summary is not rewritten).
+    if (job.batchID.length) {
+        NSMutableDictionary *batches = YMBatches();
+        NSMutableDictionary *batch = batches[job.batchID];
+        NSMutableArray *pending = [batch[@"pending"] mutableCopy];
+        if (batch && pending && ![pending containsObject:job.videoID]) {
+            [pending addObject:job.videoID];
+            batch[@"pending"] = pending;
+            batch[@"failed"] = @(MAX([batch[@"failed"] integerValue] - 1, 0));
+            YMSaveBatches(batches);
+        }
+    }
     job.state = YMQueueStateQueued; job.error = nil; job.progress = 0; job.autoRetries = 0;
     [self changed]; [self pump];
 }
@@ -340,6 +431,8 @@ static NSURL *YMBestThumbnail(id playerData) {
     if (self.running == job) self.running = nil;
     job.state = ok ? YMQueueStateDone : YMQueueStateFailed;
     job.error = ok ? nil : err; job.progress = ok ? 1 : job.progress;
+    if (ok) YMAssignToLibraryPlaylist(job.videoID, job.libraryPlaylistID);
+    YMBatchJobFinished(job, ok);
     [self changed];
     [self pump];
 }
@@ -478,6 +571,7 @@ static NSURL *YMBestThumbnail(id playerData) {
             [YMSABR useResolvedResponse:nil capture:nil];
             if (self.running == j) self.running = nil;
             j.state = YMQueueStateCancelled; j.error = nil; j.progress = 0;
+            YMBatchJobFinished(j, NO);
             [self changed];
             [self pump];
             return;
@@ -546,6 +640,144 @@ void YMDownloadQueueAdd(NSString *videoID, NSString *title, NSString *channel, N
     };
     if (!fromPlayer) { confirm(); return; }
     [YMSABR currentCapture:^(NSDictionary *capture) { job.capture = capture; confirm(); }];
+}
+
+// Whole-playlist download: every video becomes an ordinary queue job
+// (format mode, Wi-Fi-only, pause/cancel/retry all apply). Already
+// downloaded or already queued videos are skipped and counted, never
+// prompted about one by one. Videos land in a library playlist named
+// after the source playlist. `complete` is NO when only the videos loaded
+// on screen could be collected (private playlist).
+void YMDownloadQueueAddPlaylist(NSArray<NSDictionary *> *videos, NSString *playlistName,
+                                BOOL complete, __unused UIViewController *presenter) {
+    YMDownloadQueueManager *manager = [YMDownloadQueueManager shared];
+    NSMutableArray<NSDictionary *> *toAdd = [NSMutableArray array];
+    NSMutableArray<NSString *> *alreadyHave = [NSMutableArray array];
+    NSMutableArray<NSString *> *alreadyPending = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSInteger skipped = 0;
+    // One directory scan for the whole playlist, not one per video.
+    NSMutableSet<NSString *> *downloadedIDs = [NSMutableSet set];
+    NSRegularExpression *idRegex = [NSRegularExpression
+        regularExpressionWithPattern:@"\\[([A-Za-z0-9_-]{11})\\]$" options:0 error:nil];
+    for (NSURL *url in [[NSFileManager defaultManager]
+            contentsOfDirectoryAtURL:YouModDownloadsDirectoryURL()
+          includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+        NSString *base = url.lastPathComponent.stringByDeletingPathExtension;
+        NSTextCheckingResult *m = [idRegex firstMatchInString:base options:0 range:NSMakeRange(0, base.length)];
+        if (m) [downloadedIDs addObject:[base substringWithRange:[m rangeAtIndex:1]]];
+    }
+    for (NSDictionary *entry in videos) {
+        NSString *videoID = entry[@"videoID"];
+        if (![videoID isKindOfClass:[NSString class]] || videoID.length != 11 || [seen containsObject:videoID]) continue;
+        [seen addObject:videoID];
+        if ([manager isPending:videoID]) { skipped++; [alreadyPending addObject:videoID]; continue; }
+        if ([downloadedIDs containsObject:videoID]) {
+            skipped++;
+            [alreadyHave addObject:videoID];
+            continue;
+        }
+        [toAdd addObject:entry];
+    }
+    NSString *name = playlistName.length ? playlistName
+        : YMQLoc(@"PLAYLIST_DOWNLOAD_NAME", @"Playlist");
+    if (toAdd.count == 0) {
+        NSString *format = YMQLoc(@"PLAYLIST_DOWNLOAD_ALL_SKIPPED",
+            @"%@: nothing to download, %ld already downloaded or queued");
+        YouModSendToast([NSString stringWithFormat:format, name, (long)skipped]);
+        return;
+    }
+
+    void (^enqueue)(void) = ^{
+        // Library playlist with the source name, reused when it exists.
+        NSString *libraryPlaylistID = nil;
+        NSMutableArray<NSDictionary *> *playlists = [[YMLibraryHelpers playlists] mutableCopy];
+        for (NSDictionary *playlist in playlists) {
+            if ([playlist[@"name"] isKindOfClass:[NSString class]] &&
+                [playlist[@"name"] caseInsensitiveCompare:name] == NSOrderedSame &&
+                ![YMLibraryHelpers playlistLocked:playlist]) {
+                libraryPlaylistID = playlist[@"id"];
+                break;
+            }
+        }
+        if (!libraryPlaylistID.length) {
+            libraryPlaylistID = NSUUID.UUID.UUIDString;
+            [playlists addObject:@{@"id": libraryPlaylistID, @"name": name}];
+            [YMLibraryHelpers savePlaylists:playlists];
+        }
+        for (NSString *videoID in alreadyHave) YMAssignToLibraryPlaylist(videoID, libraryPlaylistID);
+        // Skipped as already queued: file into this playlist when they land.
+        for (YMQueueJob *job in manager.jobs)
+            if ([alreadyPending containsObject:job.videoID] && !job.libraryPlaylistID.length)
+                job.libraryPlaylistID = libraryPlaylistID;
+
+        // Recheck against the queue as it is now (the confirmation may
+        // have been up a while): batch pending must match created jobs.
+        NSMutableArray<NSDictionary *> *jobsToAdd = [NSMutableArray array];
+        NSInteger skippedNow = skipped;
+        for (NSDictionary *entry in toAdd) {
+            if ([manager isPending:entry[@"videoID"]]) { skippedNow++; continue; }
+            [jobsToAdd addObject:entry];
+        }
+        if (jobsToAdd.count == 0) {
+            NSString *format = YMQLoc(@"PLAYLIST_DOWNLOAD_ALL_SKIPPED",
+                @"%@: nothing to download, %ld already downloaded or queued");
+            YouModSendToast([NSString stringWithFormat:format, name, (long)skippedNow]);
+            return;
+        }
+        NSString *batchID = NSUUID.UUID.UUIDString;
+        NSMutableArray<NSString *> *pending = [NSMutableArray array];
+        for (NSDictionary *entry in jobsToAdd) [pending addObject:entry[@"videoID"]];
+        NSMutableDictionary *batches = YMBatches();
+        batches[batchID] = [@{@"name": name, @"pending": pending,
+                              @"done": @0, @"failed": @0, @"skipped": @(skippedNow)} mutableCopy];
+        YMSaveBatches(batches);
+        // Before the loop: a job can fail synchronously inside addJob.
+        NSString *format = YMQLoc(@"PLAYLIST_DOWNLOAD_QUEUED",
+            @"%@: %ld videos added to the download queue, %ld skipped");
+        YouModSendSuccess([NSString stringWithFormat:format, name,
+                           (long)jobsToAdd.count, (long)skippedNow]);
+        manager.bulkDepth++;
+        for (NSDictionary *entry in jobsToAdd) {
+            YMQueueJob *job = [YMQueueJob new];
+            job.videoID = entry[@"videoID"];
+            job.title = [entry[@"title"] isKindOfClass:[NSString class]] && [entry[@"title"] length]
+                ? entry[@"title"] : job.videoID;
+            job.channel = [entry[@"channel"] isKindOfClass:[NSString class]] ? entry[@"channel"] : nil;
+            NSString *thumb = entry[@"thumbnailURL"];
+            job.thumbnailURL = [thumb isKindOfClass:[NSString class]] && thumb.length
+                ? [NSURL URLWithString:thumb]
+                : [NSURL URLWithString:[NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/mqdefault.jpg", job.videoID]];
+            job.destination = YMDownloadDestinationFiles;
+            job.isShorts = NO;
+            job.preference = YMDefaultPreference();
+            job.audioKeys = @[];
+            job.captions = @[];
+            job.libraryPlaylistID = libraryPlaylistID;
+            job.batchID = batchID;
+            [manager addJob:job];
+        }
+        manager.bulkDepth--;
+        [manager changed];
+        [manager pump];
+    };
+
+    if (toAdd.count <= 5 && complete) { enqueue(); return; }
+    NSMutableString *message = [NSMutableString stringWithFormat:
+        YMQLoc(@"PLAYLIST_DOWNLOAD_CONFIRM", @"Download %ld videos from “%@”? %ld already downloaded or queued will be skipped."),
+        (long)toAdd.count, name, (long)skipped];
+    if (!complete)
+        [message appendFormat:@"\n%@", YMQLoc(@"PLAYLIST_DOWNLOAD_PARTIAL",
+            @"Only the videos loaded on screen were found. Scroll to the end of the playlist first to load more.")];
+    [message appendFormat:@"\n%@", YMDownloadStorageSummary()];
+    if ([manager waitingForWiFi])
+        [message appendFormat:@"\n%@", YMQLoc(@"PLAYLIST_DOWNLOAD_WIFI",
+            @"Wi-Fi-only downloads are on: the queue will wait for Wi-Fi.")];
+    YTAlertView *alert = [%c(YTAlertView) confirmationDialogWithAction:enqueue
+        actionTitle:YMQLoc(@"PLAYLIST_DOWNLOAD", @"Download playlist") cancelTitle:LOC(@"CANCEL")];
+    alert.title = name;
+    alert.subtitle = message;
+    [alert show];
 }
 
 NSUInteger YMDownloadQueueCount(void) {
