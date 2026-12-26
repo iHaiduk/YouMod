@@ -405,7 +405,9 @@ typedef NS_ENUM(NSInteger, YMSilenceState) {
             AVAssetTrack *track = audioTracks[@(param.trackID)];
             if (track) {
                 copy = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
-                [copy setVolume:param.volume atTime:kCMTimeZero]; // ramps, if any, are not introspectable
+                float baseVolume = 1.0f;
+                @try { baseVolume = [[param valueForKey:@"volume"] floatValue]; } @catch (...) {}
+                [copy setVolume:baseVolume atTime:kCMTimeZero]; // ramps, if any, are not introspectable
             } else if ([param respondsToSelector:@selector(mutableCopy)]) {
                 @try { copy = [param mutableCopy]; } @catch (...) {}
                 if (copy && ![copy isKindOfClass:[AVMutableAudioMixInputParameters class]]) copy = nil;
