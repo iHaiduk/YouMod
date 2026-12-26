@@ -91,7 +91,7 @@ BOOL YMIsOverlayButtonEnabled(NSString *identifier) {
     else if ([identifier isEqualToString:@"quality.video"]) return IS_ENABLED(QualityButton);
     else if ([identifier isEqualToString:@"share.video"]) return IS_ENABLED(ShareButton);
     else if ([identifier isEqualToString:@"loop.video"]) return IS_ENABLED(LoopButton);
-    else if ([identifier isEqualToString:@"caption.video"]) return IS_ENABLED(CaptionButton);
+    else if ([identifier isEqualToString:@"caption.video"]) return YES; // second-captions entry point: visible by default
     else if ([identifier isEqualToString:@"download.video"]) return IS_ENABLED(DownloadManager) && YMDownloadButtonPosition() != DownloadButtonPositionUnderPlayer;
     return YES;
 }
@@ -307,6 +307,7 @@ NSArray<YMOverlayButtonSpec *> *YMOrderedOverlayButtons(void) {
     }
     if ([button respondsToSelector:@selector(enableNewTouchFeedback)]) [button enableNewTouchFeedback];
     button.exclusiveTouch = YES;
+    button.accessibilityLabel = spec.displayName;
     button.tag = spec.viewTag;
     button.frame = CGRectMake(0, 0, YMOverlayButtonSize, YMOverlayButtonSize);
     [button addTarget:parent action:@selector(ymOverlayButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -470,8 +471,7 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
 
     for (YMOverlayButtonSpec *spec in specs) {
         BOOL isHiddenOnLive = isLive && ([spec.identifier isEqualToString:@"sponsorblock.toggle"] ||
-                                         [spec.identifier isEqualToString:@"loop.video"] ||
-                                         [spec.identifier isEqualToString:@"caption.video"]);
+                                         [spec.identifier isEqualToString:@"loop.video"]);
         BOOL visible = !isHiddenOnLive && ((spec.isVisible == nil) || spec.isVisible(player));
         YTQTMButton *btn = (YTQTMButton *)[self viewWithTag:spec.viewTag];
 
@@ -644,8 +644,7 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
 
     for (YMOverlayButtonSpec *spec in specs) {
         BOOL isHiddenOnLive = isLive && ([spec.identifier isEqualToString:@"sponsorblock.toggle"] ||
-                                         [spec.identifier isEqualToString:@"loop.video"] ||
-                                         [spec.identifier isEqualToString:@"caption.video"]);
+                                         [spec.identifier isEqualToString:@"loop.video"]);
         BOOL visible = !isHiddenOnLive && ((spec.isVisible == nil) || spec.isVisible(player));
         YTQTMButton *btn = (YTQTMButton *)[self viewWithTag:spec.viewTag];
 
@@ -836,6 +835,25 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
 %end
 
 %ctor {
+    // The second-captions button used to default off (legacy CaptionButton
+    // key, never settable in settings), so nobody could find dual captions
+    // in the player. Force it on once, including in a saved button order
+    // written while it defaulted off; after that the order toggle rules.
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (![defaults boolForKey:@"YouModSecondCaptionsButtonV2"]) {
+        [defaults setBool:YES forKey:@"YouModSecondCaptionsButtonV2"];
+        NSArray *savedOrder = [defaults arrayForKey:OverlayButtonOrder];
+        if (savedOrder.count > 0) {
+            NSMutableArray *migrated = [NSMutableArray array];
+            for (NSDictionary *entry in savedOrder) {
+                if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                NSMutableDictionary *copy = [entry mutableCopy];
+                if ([copy[@"id"] isEqualToString:@"caption.video"]) copy[@"enabled"] = @YES;
+                [migrated addObject:copy];
+            }
+            [defaults setObject:migrated forKey:OverlayButtonOrder];
+        }
+    }
     YMOverlayButtonSpec *mute = [[YMOverlayButtonSpec alloc] init];
     mute.identifier = @"mute.video";
     mute.symbolName = IS_ENABLED(KeepMutedKey) ? @"speaker.slash" : @"speaker.wave.2";
@@ -918,7 +936,7 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
     caption.identifier = @"caption.video";
     caption.symbolName = @"captions.bubble";
     caption.settingsSymbolName = @"captions.bubble";
-    caption.displayName = LOC(@"CAPTION_BUTTON");
+    caption.displayName = LOC(@"SECOND_CAPTIONS");
     caption.sortOrder = 800;
     caption.isVisible = ^BOOL(YTPlayerViewController *player) {
         return YMIsOverlayButtonEnabled(@"caption.video");

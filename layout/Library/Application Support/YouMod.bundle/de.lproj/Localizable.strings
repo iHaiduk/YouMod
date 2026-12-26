@@ -917,3 +917,4 @@
 "REMOVE_NOTIFY_OPTION_DESC" = "Entfernt „Benachrichtigen“ aus dem Kontextmenü.";
 "REMOVE_CLEARSCREEN_OPTION" = "„Bildschirm leeren“ entfernen";
 "REMOVE_CLEARSCREEN_OPTION_DESC" = "Entfernt „Bildschirm leeren“ aus dem Kontextmenü.";
+"SECOND_CAPTIONS" = "Second captions";

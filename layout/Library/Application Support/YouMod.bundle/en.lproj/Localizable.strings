@@ -243,7 +243,7 @@
 "ONBOARDING_TITLE" = "Welcome to YouMod";
 "ONBOARDING_SETTINGS" = "YouMod settings: the gear button on this tab, or the YouMod section in YouTube settings.";
 "ONBOARDING_DOWNLOADS" = "Downloads live on this tab. To download, open a video and tap the download button in the player. Long-press or swipe a download for more actions.";
-"ONBOARDING_DUAL_CAPTIONS" = "Dual captions (original + translation): turn them on in YouMod settings under Player, or from the captions button menu in the player.";
+"ONBOARDING_DUAL_CAPTIONS" = "Dual captions (original + translation): during a video tap the captions button in the player overlay, or open the gear menu and pick Second captions.";
 "ONBOARDING_NOTIFICATIONS" = "Downloads keep going in the background. Allow notifications and YouMod will tell you when they finish.";
 "ONBOARDING_ENABLE_NOTIFICATIONS" = "Enable notifications";
 "ONBOARDING_GOT_IT" = "Got it";
@@ -970,6 +970,7 @@
 "REMOVE_CLEARSCREEN_OPTION" = "Removes 'Clear Screen' option";
 "REMOVE_CLEARSCREEN_OPTION_DESC" = "Removes 'Clear Screen' option from the flyout menu.";
 "DUAL_CAPTIONS" = "Dual captions (translated)";
+"SECOND_CAPTIONS" = "Second captions";
 "DUAL_CAPTIONS_DESC" = "Shows a second, translated caption row over the video while native captions stay in the original language. Regular videos only.";
 "DUAL_CAPTIONS_LANG" = "Translation language";
 "DUAL_CAPTIONS_LANG_DESC" = "Language of the second caption row. Empty uses your device language.";

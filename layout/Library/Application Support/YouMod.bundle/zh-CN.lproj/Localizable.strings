@@ -915,3 +915,4 @@
 "REMOVE_NOTIFY_OPTION_DESC" = "从浮动菜单中移除“通知我”选项。";
 "REMOVE_CLEARSCREEN_OPTION" = "移除“清除屏幕”选项";
 "REMOVE_CLEARSCREEN_OPTION_DESC" = "从浮动菜单中移除“清除屏幕”选项。";
+"SECOND_CAPTIONS" = "Second captions";

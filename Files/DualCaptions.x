@@ -413,7 +413,7 @@ static void YMDualRefresh(YTPlayerViewController *player) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = LOC(@"DUAL_CAPTIONS");
+    self.title = LOC(@"SECOND_CAPTIONS");
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                       target:self action:@selector(doneTapped)];
@@ -463,7 +463,7 @@ static void YMDualRefresh(YTPlayerViewController *player) {
     BOOL enabled = IS_ENABLED(DualCaptions);
     switch (indexPath.section) {
         case 0:
-            cell.textLabel.text = LOC(@"DUAL_CAPTIONS");
+            cell.textLabel.text = LOC(@"SECOND_CAPTIONS");
             cell.detailTextLabel.text = enabled ? LOC(@"DUAL_CAPTIONS_ON") : LOC(@"DUAL_CAPTIONS_OFF");
             cell.accessoryType = enabled ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
             break;
@@ -736,4 +736,44 @@ static void YMDualTick(YTPlayerViewController *player) {
     YMDualTick(self);
 }
 
+%end
+
+// Second entry point: the native player settings (gear) menu. The overlay
+// button alone was not findable — it defaulted off and reads as a generic
+// captions icon. Detect the player settings menu by its known item
+// identifiers so feed/comment menus stay untouched.
+%hook YTMenuController
+- (NSMutableArray <YTActionSheetAction *> *)actionsForRenderers:(NSMutableArray <YTIMenuItemSupportedRenderers *> *)renderers fromView:(UIView *)fromView entry:(id)entry shouldLogItems:(BOOL)shouldLogItems firstResponder:(YTMainAppVideoPlayerOverlayViewController *)firstResponder {
+    NSMutableArray <YTActionSheetAction *> *actions = %orig;
+    if (![firstResponder isKindOfClass:%c(YTMainAppVideoPlayerOverlayViewController)]) return actions;
+    BOOL isPlayerSettingsMenu = NO;
+    for (YTIMenuItemSupportedRenderers *renderer in renderers) {
+        NSString *identifier = nil;
+        @try {
+            YTIMenuItemSupportedRenderersElementRendererCompatibilityOptionsExtension *extension =
+                (YTIMenuItemSupportedRenderersElementRendererCompatibilityOptionsExtension *)
+                [renderer.elementRenderer.compatibilityOptions messageForFieldNumber:396644439];
+            identifier = extension.menuItemIdentifier;
+        } @catch (id ex) {}
+        if ([identifier isEqualToString:@"menu_item_playback_speed"] ||
+            [identifier isEqualToString:@"menu_item_video_quality"] ||
+            [identifier isEqualToString:@"menu_item_captions"] ||
+            [identifier isEqualToString:@"menu_item_subtitles"]) { isPlayerSettingsMenu = YES; break; }
+    }
+    if (!isPlayerSettingsMenu) return actions;
+    YTPlayerViewController *player =
+        [firstResponder.parentViewController isKindOfClass:%c(YTPlayerViewController)]
+            ? (YTPlayerViewController *)firstResponder.parentViewController
+            : YouModCurrentPlayerViewController;
+    if (!player) return actions;
+    [actions addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"SECOND_CAPTIONS")
+        iconImage:[UIImage systemImageNamed:@"captions.bubble"] style:0
+        handler:^(__unused YTActionSheetAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                YMDualCaptionsPresentMenu(player, fromView);
+            });
+        }]];
+    return actions;
+}
 %end

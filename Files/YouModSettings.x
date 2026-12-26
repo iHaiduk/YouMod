@@ -2174,7 +2174,7 @@ static const void *kYMOverlayMoveInFlightKey = &kYMOverlayMoveInFlightKey;
     if ([buttonID isEqualToString:@"quality.video"]) return LOC(@"QUALITY_BUTTON");
     if ([buttonID isEqualToString:@"share.video"]) return LOC(@"SHARE_BUTTON");
     if ([buttonID isEqualToString:@"loop.video"]) return LOC(@"LOOP_BUTTON");
-    if ([buttonID isEqualToString:@"caption.video"]) return LOC(@"CAPTION_BUTTON");
+    if ([buttonID isEqualToString:@"caption.video"]) return LOC(@"SECOND_CAPTIONS");
     if ([buttonID isEqualToString:@"sleep.timer"]) return LOC(@"SLEEP_TIMER");
     if ([buttonID isEqualToString:@"pip.video"]) return LOC(@"PIP_BUTTON");
     return buttonID;
