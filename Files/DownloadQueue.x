@@ -180,14 +180,19 @@ static NSURL *YMBestThumbnail(id playerData) {
     // video. Poll for it instead of failing restored jobs right away.
     __weak YMDownloadQueueManager *weakSelf = self;
     __block int attempts = 0;
-    __block void (^waitForTemplate)(void) = ^{
+    NSMutableArray *waitBox = [NSMutableArray arrayWithObject:[NSNull null]];
+    void (^waitForTemplate)(void) = ^{
         YMDownloadQueueManager *strongSelf = weakSelf;
         if (!strongSelf) return;
         if ([YMPlayerResolver templateReady]) { [strongSelf pump]; return; }
-        if (++attempts < 120) // ~10 minutes of foreground time
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-                           dispatch_get_main_queue(), waitForTemplate);
+        if (++attempts < 120) { // ~10 minutes of foreground time
+            id again = waitBox.firstObject;
+            if (again != [NSNull null])
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                               dispatch_get_main_queue(), again);
+        }
     };
+    waitBox[0] = [waitForTemplate copy];
     dispatch_async(dispatch_get_main_queue(), waitForTemplate);
 }
 
