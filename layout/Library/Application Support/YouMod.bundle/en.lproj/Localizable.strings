@@ -219,6 +219,36 @@
 "LIBRARY_RENAME_FAILED" = "Couldn't rename the file";
 "LIBRARY_NO_VIDEO_ID" = "Couldn't find this video's ID";
 
+"LIBRARY_PLAY" = "Play";
+"LIBRARY_OPEN_PLAYLIST" = "Open playlist";
+"LIBRARY_DELETE_CONFIRM" = "This download will be deleted from your device.";
+"LIBRARY_DELETE_PLAYLIST_CONFIRM" = "The playlist will be deleted. Downloaded files stay in your library.";
+"LIBRARY_EMPTY_DETAIL" = "Open a video and tap the download button in the player. Finished downloads appear here and play offline.";
+"LIBRARY_EMPTY_OPEN_SETTINGS" = "Open YouMod settings";
+"LIBRARY_EMPTY_PLAYLISTS_DETAIL" = "Group downloads into playlists to find them faster.";
+"LIBRARY_EMPTY_PLAYLIST_TITLE" = "This playlist is empty";
+"LIBRARY_EMPTY_PLAYLIST_DETAIL" = "Long-press a download (or tap its … menu) and choose Add to playlist.";
+"LIBRARY_EMPTY_PRIVATE_TITLE" = "Nothing private yet";
+"LIBRARY_EMPTY_PRIVATE_DETAIL" = "Long-press a download (or tap its … menu) and choose Mark as Private to hide it here behind Face ID, Touch ID, or your passcode.";
+"LIBRARY_EMPTY_SEARCH_TITLE" = "No results for “%@”";
+"LIBRARY_EMPTY_SEARCH_DETAIL" = "Check the spelling or try a different search.";
+"LIBRARY_EMPTY_CLEAR_SEARCH" = "Clear search";
+"LIBRARY_EMPTY_VIDEOS_TITLE" = "No videos downloaded yet";
+"LIBRARY_EMPTY_SHORTS_TITLE" = "No Shorts downloaded yet";
+"LIBRARY_EMPTY_AUDIO_TITLE" = "No audio downloads yet";
+"LIBRARY_EMPTY_TYPE_DETAIL" = "Downloads of other types are still in the All tab.";
+"LIBRARY_EMPTY_SHOW_ALL" = "Show all downloads";
+"LIBRARY_EMPTY_FILED_TITLE" = "Nothing unfiled here";
+"LIBRARY_EMPTY_FILED_DETAIL" = "Your downloads are inside playlists or the Private tab.";
+"ONBOARDING_TITLE" = "Welcome to YouMod";
+"ONBOARDING_SETTINGS" = "YouMod settings: the gear button on this tab, or the YouMod section in YouTube settings.";
+"ONBOARDING_DOWNLOADS" = "Downloads live on this tab. To download, open a video and tap the download button in the player. Long-press or swipe a download for more actions.";
+"ONBOARDING_DUAL_CAPTIONS" = "Dual captions (original + translation): turn them on in YouMod settings under Player, or from the captions button menu in the player.";
+"ONBOARDING_NOTIFICATIONS" = "Downloads keep going in the background. Allow notifications and YouMod will tell you when they finish.";
+"ONBOARDING_ENABLE_NOTIFICATIONS" = "Enable notifications";
+"ONBOARDING_GOT_IT" = "Got it";
+
+
 "LIBRARY_PLAYER_PREVIOUS" = "Previous";
 "LIBRARY_PLAYER_NEXT" = "Next";
 "LIBRARY_PLAYER_SHUFFLE" = "Shuffle";

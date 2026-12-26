@@ -1,4 +1,5 @@
 #import "Headers.h"
+#import <UserNotifications/UserNotifications.h>
 
 // Library helpers: data store, text/format, thumbnails and media info.
 @implementation YMLibraryHelpers
@@ -334,6 +335,29 @@ static void ymAppendStreamLines(NSArray<NSDictionary *> *streams, NSMutableArray
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [YMLibraryStyle youTubeBackgroundColor];
+        // Opaque so a horizontal swipe can slide it over the action icons behind it.
+        self.contentView.backgroundColor = [YMLibraryStyle youTubeBackgroundColor];
+
+        _swipeDeleteIconView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"trash.fill"]];
+        _swipeDeleteIconView.tintColor = [UIColor whiteColor];
+        _swipeDeleteIconView.alpha = 0;
+        _swipeDeleteIconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [self insertSubview:_swipeDeleteIconView belowSubview:self.contentView];
+        _swipeActionsIconView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"square.and.arrow.up"]];
+        _swipeActionsIconView.tintColor = [UIColor whiteColor];
+        _swipeActionsIconView.alpha = 0;
+        _swipeActionsIconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [self insertSubview:_swipeActionsIconView belowSubview:self.contentView];
+        [NSLayoutConstraint activateConstraints:@[
+            [_swipeDeleteIconView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-20],
+            [_swipeDeleteIconView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_swipeDeleteIconView.widthAnchor constraintEqualToConstant:24],
+            [_swipeDeleteIconView.heightAnchor constraintEqualToConstant:24],
+            [_swipeActionsIconView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:20],
+            [_swipeActionsIconView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_swipeActionsIconView.widthAnchor constraintEqualToConstant:24],
+            [_swipeActionsIconView.heightAnchor constraintEqualToConstant:24],
+        ]];
 
         _thumbnailImageView = [UIImageView new];
         _thumbnailImageView.contentMode = UIViewContentModeScaleAspectFill;
@@ -437,6 +461,14 @@ static void ymAppendStreamLines(NSArray<NSDictionary *> *streams, NSMutableArray
                          multiplier:(CGFloat)MIN(MAX(progress, 0.02), 1.0)];
         self.watchProgressFillWidthConstraint.active = YES;
     }
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.contentView.transform = CGAffineTransformIdentity;
+    self.backgroundColor = [YMLibraryStyle youTubeBackgroundColor];
+    self.swipeDeleteIconView.alpha = 0;
+    self.swipeActionsIconView.alpha = 0;
 }
 
 - (void)menuTapped {
@@ -1821,6 +1853,145 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
 
 @end
 
+#pragma mark - Onboarding (shown once, on first library open)
+
+static NSString * const kYouModOnboardingShownKey = @"YouModOnboardingShownV1";
+
+// One dismissible card: where settings/downloads are, dual captions, and the
+// background-download notification permission (only requested from here, with
+// the explanation above the button, and only while iOS has not asked yet).
+@interface YMOnboardingViewController : UIViewController
+@property (nonatomic, assign) BOOL needsNotificationPermission;
+@end
+
+@implementation YMOnboardingViewController
+
+- (UIView *)rowWithIcon:(NSString *)icon text:(NSString *)text {
+    UIImageView *iconView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:icon]];
+    iconView.tintColor = [YMHelpers accentColor];
+    iconView.contentMode = UIViewContentModeScaleAspectFit;
+    [iconView setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [NSLayoutConstraint activateConstraints:@[
+        [iconView.widthAnchor constraintEqualToConstant:28],
+        [iconView.heightAnchor constraintEqualToConstant:28],
+    ]];
+    UILabel *label = [UILabel new];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:15];
+    label.textColor = [UIColor labelColor];
+    label.numberOfLines = 0;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[iconView, label]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 14;
+    row.alignment = UIStackViewAlignmentTop;
+    return row;
+}
+
+- (UIButton *)buttonWithTitle:(NSString *)title filled:(BOOL)filled action:(SEL)action {
+    UIButtonConfiguration *config = filled ? [UIButtonConfiguration filledButtonConfiguration]
+                                           : [UIButtonConfiguration tintedButtonConfiguration];
+    config.title = title;
+    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(12, 20, 12, 20);
+    if (filled) config.baseBackgroundColor = [YMHelpers accentColor];
+    else config.baseForegroundColor = [YMHelpers accentColor];
+    UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [YMLibraryStyle youTubeBackgroundColor];
+
+    UILabel *title = [UILabel new];
+    title.text = [YMLibraryHelpers localizedText:@"ONBOARDING_TITLE" fallback:@"Welcome to YouMod"];
+    title.font = [UIFont systemFontOfSize:24 weight:UIFontWeightBold];
+    title.textColor = [UIColor labelColor];
+    title.numberOfLines = 0;
+
+    NSMutableArray<UIView *> *rows = [NSMutableArray arrayWithObject:title];
+    [rows addObject:[self rowWithIcon:@"gearshape"
+        text:[YMLibraryHelpers localizedText:@"ONBOARDING_SETTINGS"
+            fallback:@"YouMod settings: the gear button on this tab, or the YouMod section in YouTube settings."]]];
+    [rows addObject:[self rowWithIcon:@"arrow.down.circle"
+        text:[YMLibraryHelpers localizedText:@"ONBOARDING_DOWNLOADS"
+            fallback:@"Downloads live on this tab. To download, open a video and tap the download button in the player. Long-press or swipe a download for more actions."]]];
+    [rows addObject:[self rowWithIcon:@"captions.bubble"
+        text:[YMLibraryHelpers localizedText:@"ONBOARDING_DUAL_CAPTIONS"
+            fallback:@"Dual captions (original + translation): turn them on in YouMod settings under Player, or from the captions button menu in the player."]]];
+    [rows addObject:[self rowWithIcon:@"bell"
+        text:[YMLibraryHelpers localizedText:@"ONBOARDING_NOTIFICATIONS"
+            fallback:@"Downloads keep going in the background. Allow notifications and YouMod will tell you when they finish."]]];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 20;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    [self.view addSubview:scroll];
+
+    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
+    if (self.needsNotificationPermission) {
+        [buttons addObject:[self buttonWithTitle:[YMLibraryHelpers localizedText:@"ONBOARDING_ENABLE_NOTIFICATIONS" fallback:@"Enable notifications"]
+                                          filled:NO action:@selector(enableNotificationsTapped)]];
+    }
+    [buttons addObject:[self buttonWithTitle:[YMLibraryHelpers localizedText:@"ONBOARDING_GOT_IT" fallback:@"Got it"]
+                                      filled:YES action:@selector(gotItTapped)]];
+    UIStackView *buttonStack = [[UIStackView alloc] initWithArrangedSubviews:buttons];
+    buttonStack.axis = UILayoutConstraintAxisVertical;
+    buttonStack.spacing = 10;
+    buttonStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:buttonStack];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:buttonStack.topAnchor constant:-12],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-16],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48],
+        [buttonStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
+        [buttonStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
+        [buttonStack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+    ]];
+}
+
+- (void)markShownAndDismiss {
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kYouModOnboardingShownKey];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)gotItTapped {
+    [self markShownAndDismiss];
+}
+
+- (void)enableNotificationsTapped {
+    // The only place the permission is requested: after the explanation above,
+    // and after this card has dismissed so the system prompt presents cleanly.
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kYouModOnboardingShownKey];
+    [self dismissViewControllerAnimated:YES completion:^{
+        [[UNUserNotificationCenter currentNotificationCenter]
+            requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                          completionHandler:^(__unused BOOL granted, __unused NSError *error) {}];
+    }];
+}
+
+// Swipe-down dismissal also closes it forever.
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed)
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kYouModOnboardingShownKey];
+}
+
+@end
+
 #pragma mark - Library view controller
 
 @implementation YMLibraryViewController
@@ -2218,34 +2389,59 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
         [_collectionView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     ]];
 
+    // Empty state: icon + title + explanation + one call to action, filled in
+    // per tab/search by -updateEmptyState. Hidden whenever rows or the active
+    // downloads panel are on screen.
     _emptyLabel = [UILabel new];
-    _emptyLabel.text = [self.selectedType isEqualToString:kYMLibraryTypePlaylists] ? [YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_NO_PLAYLISTS" fallback:@"No playlists yet"] : LOC(@"DOWNLOAD_LIBRARY_EMPTY");
-    _emptyLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    _emptyLabel.textColor = [UIColor secondaryLabelColor];
+    _emptyLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    _emptyLabel.textColor = [UIColor labelColor];
     _emptyLabel.textAlignment = NSTextAlignmentCenter;
+    _emptyLabel.numberOfLines = 0;
     _emptyLabel.hidden = YES;
-    _emptyIconView.hidden = YES;
     _emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_emptyLabel];
-    [NSLayoutConstraint activateConstraints:@[
-        [_emptyLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_emptyLabel.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [_emptyLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:24],
-        [_emptyLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-24],
-    ]];
+
+    _emptyDetailLabel = [UILabel new];
+    _emptyDetailLabel.font = [UIFont systemFontOfSize:14];
+    _emptyDetailLabel.textColor = [UIColor secondaryLabelColor];
+    _emptyDetailLabel.textAlignment = NSTextAlignmentCenter;
+    _emptyDetailLabel.numberOfLines = 0;
+    _emptyDetailLabel.hidden = YES;
+    _emptyDetailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_emptyDetailLabel];
+
+    UIButtonConfiguration *emptyButtonConfig = [UIButtonConfiguration filledButtonConfiguration];
+    emptyButtonConfig.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    emptyButtonConfig.baseBackgroundColor = [YMHelpers accentColor];
+    emptyButtonConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 20, 10, 20);
+    _emptyActionButton = [UIButton buttonWithConfiguration:emptyButtonConfig primaryAction:nil];
+    _emptyActionButton.hidden = YES;
+    _emptyActionButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_emptyActionButton addTarget:self action:@selector(emptyActionTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_emptyActionButton];
 
     _emptyIconView = [UIImageView new];
-    _emptyIconView.image = [[YMIconProvider settingsIcon:@"download_settings"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     _emptyIconView.tintColor = [UIColor secondaryLabelColor];
     _emptyIconView.contentMode = UIViewContentModeScaleAspectFit;
     _emptyIconView.hidden = YES;
     _emptyIconView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_emptyIconView];
     [NSLayoutConstraint activateConstraints:@[
+        [_emptyLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [_emptyLabel.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor constant:-30],
+        [_emptyLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:24],
+        [_emptyLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-24],
         [_emptyIconView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [_emptyIconView.bottomAnchor constraintEqualToAnchor:_emptyLabel.topAnchor constant:-12],
         [_emptyIconView.widthAnchor constraintEqualToConstant:56],
         [_emptyIconView.heightAnchor constraintEqualToConstant:56],
+        [_emptyDetailLabel.topAnchor constraintEqualToAnchor:_emptyLabel.bottomAnchor constant:8],
+        [_emptyDetailLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [_emptyDetailLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:32],
+        [_emptyDetailLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-32],
+        [_emptyDetailLabel.widthAnchor constraintLessThanOrEqualToConstant:420],
+        [_emptyActionButton.topAnchor constraintEqualToAnchor:_emptyDetailLabel.bottomAnchor constant:16],
+        [_emptyActionButton.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
     ]];
 
     [self updateSearchBarTheme];
@@ -2392,9 +2588,140 @@ static const CGFloat ymRefreshHiddenTravel = 72.0; // how far the bubble sits ab
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self scrollToSelectedTypeAnimated:YES];
+    [self maybePresentOnboarding];
     // Watched-progress bars may have moved while the player was open.
     NSArray<NSIndexPath *> *visible = [self.collectionView indexPathsForVisibleItems];
     if (visible.count > 0) [self.collectionView reloadItemsAtIndexPaths:visible];
+}
+
+#pragma mark - Onboarding + empty states
+
+// First library open only; never blocks (sheet, swipe to dismiss, flag set on
+// any dismissal). Existing installs see it once after updating.
+- (void)maybePresentOnboarding {
+    if (self.onboardingPresented || self.presentedViewController || !self.view.window) return;
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kYouModOnboardingShownKey]) return;
+    __weak typeof(self) weakSelf = self;
+    [[UNUserNotificationCenter currentNotificationCenter] getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.onboardingPresented || strongSelf.presentedViewController || !strongSelf.view.window) return;
+            if ([[NSUserDefaults standardUserDefaults] boolForKey:kYouModOnboardingShownKey]) return;
+            strongSelf.onboardingPresented = YES;
+            YMOnboardingViewController *onboarding = [YMOnboardingViewController new];
+            onboarding.needsNotificationPermission = settings.authorizationStatus == UNAuthorizationStatusNotDetermined;
+            onboarding.modalPresentationStyle = UIModalPresentationPageSheet;
+            UISheetPresentationController *sheet = onboarding.sheetPresentationController;
+            if (sheet) {
+                sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent, UISheetPresentationControllerDetent.largeDetent];
+                sheet.prefersGrabberVisible = YES;
+            }
+            [strongSelf presentViewController:onboarding animated:YES completion:nil];
+        });
+    }];
+}
+
+- (void)hideEmptyState {
+    self.emptyLabel.hidden = YES;
+    self.emptyDetailLabel.hidden = YES;
+    self.emptyIconView.hidden = YES;
+    self.emptyActionButton.hidden = YES;
+    self.emptyActionKind = 0;
+}
+
+// One explanation + at most one action per situation. Never shown over rows
+// or over the active-downloads panel (its progress is the explanation then).
+- (void)updateEmptyState {
+    if (self.rows.count > 0 || [self activeDownloadJobs].count > 0) {
+        [self hideEmptyState];
+        return;
+    }
+    NSString *query = [self.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL viewingPlaylist = self.selectedPlaylistID.length > 0;
+    NSString *icon = @"arrow.down.circle";
+    NSString *title = nil;
+    NSString *detail = nil;
+    NSString *actionTitle = nil;
+    NSInteger actionKind = 0;
+
+    if (query.length > 0) {
+        icon = @"magnifyingglass";
+        title = [NSString stringWithFormat:[YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_SEARCH_TITLE" fallback:@"No results for \u201c%@\u201d"], query];
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_SEARCH_DETAIL" fallback:@"Check the spelling or try a different search."];
+        actionTitle = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_CLEAR_SEARCH" fallback:@"Clear search"];
+        actionKind = 3;
+    } else if (viewingPlaylist) {
+        icon = @"music.note.list";
+        title = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_PLAYLIST_TITLE" fallback:@"This playlist is empty"];
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_PLAYLIST_DETAIL" fallback:@"Long-press a download (or tap its \u2026 menu) and choose Add to playlist."];
+        actionTitle = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_SHOW_ALL" fallback:@"Show all downloads"];
+        actionKind = 4;
+    } else if ([self.selectedType isEqualToString:kYMLibraryTypePlaylists]) {
+        icon = @"music.note.list";
+        title = [YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_NO_PLAYLISTS" fallback:@"No playlists yet"];
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_PLAYLISTS_DETAIL" fallback:@"Group downloads into playlists to find them faster."];
+        actionTitle = [YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_CREATE_PLAYLIST" fallback:@"Create playlist"];
+        actionKind = 2;
+    } else if ([self.selectedType isEqualToString:kYMLibraryTypePrivate]) {
+        icon = @"lock";
+        title = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_PRIVATE_TITLE" fallback:@"Nothing private yet"];
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_PRIVATE_DETAIL" fallback:@"Long-press a download (or tap its \u2026 menu) and choose Mark as Private to hide it here behind Face ID, Touch ID, or your passcode."];
+    } else if ([self.selectedType isEqualToString:kYMLibraryTypeVideos]
+               || [self.selectedType isEqualToString:kYMLibraryTypeShorts]
+               || [self.selectedType isEqualToString:kYMLibraryTypeAudio]) {
+        BOOL audio = [self.selectedType isEqualToString:kYMLibraryTypeAudio];
+        icon = audio ? @"music.note" : @"film";
+        title = [YMLibraryHelpers localizedText:audio ? @"LIBRARY_EMPTY_AUDIO_TITLE"
+            : ([self.selectedType isEqualToString:kYMLibraryTypeShorts] ? @"LIBRARY_EMPTY_SHORTS_TITLE" : @"LIBRARY_EMPTY_VIDEOS_TITLE")
+            fallback:audio ? @"No audio downloads yet"
+            : ([self.selectedType isEqualToString:kYMLibraryTypeShorts] ? @"No Shorts downloaded yet" : @"No videos downloaded yet")];
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_TYPE_DETAIL" fallback:@"Downloads of other types are still in the All tab."];
+        actionTitle = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_SHOW_ALL" fallback:@"Show all downloads"];
+        actionKind = 4;
+    } else if (self.allRows.count > 0) {
+        // Everything is filed into playlists or Private, so All looks empty.
+        icon = @"tray";
+        title = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_FILED_TITLE" fallback:@"Nothing unfiled here"];
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_FILED_DETAIL" fallback:@"Your downloads are inside playlists or the Private tab."];
+    } else {
+        title = LOC(@"DOWNLOAD_LIBRARY_EMPTY");
+        detail = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_DETAIL" fallback:@"Open a video and tap the download button in the player. Finished downloads appear here and play offline."];
+        actionTitle = [YMLibraryHelpers localizedText:@"LIBRARY_EMPTY_OPEN_SETTINGS" fallback:@"Open YouMod settings"];
+        actionKind = 1;
+    }
+
+    self.emptyIconView.image = [UIImage systemImageNamed:icon];
+    self.emptyLabel.text = title;
+    self.emptyDetailLabel.text = detail;
+    self.emptyActionKind = actionKind;
+    if (actionTitle) {
+        UIButtonConfiguration *config = self.emptyActionButton.configuration;
+        config.title = actionTitle;
+        self.emptyActionButton.configuration = config;
+    }
+    self.emptyLabel.hidden = NO;
+    self.emptyDetailLabel.hidden = detail.length == 0;
+    self.emptyIconView.hidden = NO;
+    self.emptyActionButton.hidden = actionKind == 0;
+}
+
+- (void)emptyActionTapped {
+    switch (self.emptyActionKind) {
+        case 1: [self openSettingsTapped]; break;
+        case 2: [self createPlaylistTapped]; break;
+        case 3:
+            self.searchBar.text = @"";
+            [self.searchBar resignFirstResponder];
+            [self applyFilter:@""];
+            break;
+        case 4:
+            self.selectedPlaylistID = nil;
+            self.selectedType = kYMLibraryTypeAll;
+            [[NSUserDefaults standardUserDefaults] setObject:self.selectedType forKey:@"YouModDownloadLibrarySelectedType"];
+            [self refreshTypeSelection];
+            break;
+        default: break;
+    }
 }
 
 - (void)updateHeaderVisibility {
@@ -2813,8 +3140,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
         }];
     }
     if (active.count > 0) {
-        self.emptyLabel.hidden = YES;
-        self.emptyIconView.hidden = YES;
+        [self hideEmptyState];
     } else if (self.rows.count == 0) {
         [self applyFiltersAndSort];
     }
@@ -2969,10 +3295,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
     [combined addObjectsFromArray:filtered];
     self.rows = combined;
     [self.collectionView reloadData];
-    self.emptyLabel.text = ([self.selectedType isEqualToString:kYMLibraryTypePlaylists] && !viewingPlaylist) ? [YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_NO_PLAYLISTS" fallback:@"No playlists yet"] : LOC(@"DOWNLOAD_LIBRARY_EMPTY");
-    BOOL hasActiveDownloads = self.downloadRowViews.count > 0;
-    self.emptyLabel.hidden = self.rows.count > 0 || hasActiveDownloads;
-    self.emptyIconView.hidden = self.rows.count > 0 || hasActiveDownloads;
+    [self updateEmptyState];
 }
 
 - (void)applyFiltersAndSort {
@@ -3282,6 +3605,20 @@ static UIView *YMFindView(UIView *root, Class cls) {
         cell.selectionBox.hidden = YES;
         cell.selectionCheckView.hidden = YES;
     }
+    // Horizontal swipe on the cell (grid has no table-style swipe actions):
+    // left = delete (with confirmation), right = share / add to playlist.
+    // Direction-locked in the gesture delegate so vertical scrolling, taps,
+    // the ellipsis button and selection mode keep working untouched.
+    BOOL hasSwipe = NO;
+    for (UIGestureRecognizer *gesture in cell.contentView.gestureRecognizers)
+        if ([gesture.name isEqualToString:@"ymLibrarySwipe"]) hasSwipe = YES;
+    if (!hasSwipe) {
+        UIPanGestureRecognizer *swipe = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleCellSwipe:)];
+        swipe.name = @"ymLibrarySwipe";
+        swipe.delegate = self;
+        swipe.maximumNumberOfTouches = 1;
+        [cell.contentView addGestureRecognizer:swipe];
+    }
     __weak typeof(self) weakSelf = self;
     __weak YMLibraryVideoCell *weakCell = cell;
     cell.menuTappedHandler = ^(UIView *sourceView) {
@@ -3313,6 +3650,185 @@ static UIView *YMFindView(UIView *root, Class cls) {
     }
     NSURL *fileURL = [NSURL fileURLWithPath:row.path];
     [self playLibraryFileAtURL:fileURL row:row];
+}
+
+#pragma mark - Long-press context menu + cell swipe
+
+// Long-press is the primary quick-actions path in a grid: native preview of
+// the cell plus the same handlers as the ellipsis menu. Nil in selection
+// mode so bulk selection stays a pure tap flow.
+- (UIContextMenuConfiguration *)collectionView:(UICollectionView *)collectionView
+    contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)indexPath
+                                         point:(CGPoint)point {
+    if (self.isSelectionMode || indexPath.item >= (NSInteger)self.rows.count) return nil;
+    YMLibraryRow *row = self.rows[indexPath.item];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:indexPath
+        previewProvider:nil
+        actionProvider:^UIMenu *(__unused NSArray<UIMenuElement *> *suggestedActions) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return nil;
+            UIView *sourceView = [strongSelf.collectionView cellForItemAtIndexPath:indexPath] ?: strongSelf.collectionView;
+            NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+            if (row.isPlaylist) {
+                [actions addObject:[UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_OPEN_PLAYLIST" fallback:@"Open playlist"]
+                    image:[UIImage systemImageNamed:@"music.note.list"] identifier:nil
+                    handler:^(__unused UIAction *action) {
+                        strongSelf.selectedPlaylistID = row.playlistID;
+                        [strongSelf refreshTypeSelection];
+                    }]];
+                [actions addObject:[UIAction actionWithTitle:[YMLibraryHelpers localizedText:row.isLocked ? @"DOWNLOAD_LIBRARY_UNLOCK_PLAYLIST" : @"DOWNLOAD_LIBRARY_LOCK_PLAYLIST"
+                        fallback:row.isLocked ? @"Unlock playlist" : @"Lock playlist"]
+                    image:[UIImage systemImageNamed:row.isLocked ? @"lock.open" : @"lock"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf toggleLockForPlaylistRow:row]; }]];
+            } else {
+                NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+                [actions addObject:[UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAY" fallback:@"Play"]
+                    image:[UIImage systemImageNamed:@"play.fill"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf playLibraryFileAtURL:fileURL row:row]; }]];
+                [actions addObject:[UIAction actionWithTitle:LOC(@"LIBRARY_SHARE")
+                    image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
+                    handler:^(__unused UIAction *action) { YouModShareItem(fileURL, strongSelf, sourceView); }]];
+                [actions addObject:[UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_ADD_TO_PLAYLIST" fallback:@"Add to playlist"]
+                    image:[UIImage systemImageNamed:@"text.badge.plus"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf showPlaylistPickerForRow:row sourceView:sourceView]; }]];
+                [actions addObject:[UIAction actionWithTitle:LOC(@"LIBRARY_RENAME")
+                    image:[UIImage systemImageNamed:@"pencil"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf presentRenameDialogForRow:row]; }]];
+                [actions addObject:[UIAction actionWithTitle:[YMLibraryHelpers localizedText:row.isPrivate ? @"DOWNLOAD_LIBRARY_MARK_PUBLIC" : @"DOWNLOAD_LIBRARY_MARK_PRIVATE"
+                        fallback:row.isPrivate ? @"Remove from Private" : @"Mark as Private"]
+                    image:[UIImage systemImageNamed:row.isPrivate ? @"lock.open" : @"lock"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf togglePrivateForRow:row]; }]];
+                if (!row.isAudio) {
+                    [actions addObject:[UIAction actionWithTitle:LOC(@"LIBRARY_SAVE_THUMBNAIL")
+                        image:[UIImage systemImageNamed:@"photo"] identifier:nil
+                        handler:^(__unused UIAction *action) { [strongSelf saveThumbnailToPhotosForRow:row]; }]];
+                }
+                [actions addObject:[UIAction actionWithTitle:LOC(@"LIBRARY_OPEN_VIDEO")
+                    image:[UIImage systemImageNamed:@"play.rectangle"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf openOriginalVideoForRow:row]; }]];
+                [actions addObject:[UIAction actionWithTitle:LOC(@"LIBRARY_VIEW_INFO")
+                    image:[UIImage systemImageNamed:@"info.circle"] identifier:nil
+                    handler:^(__unused UIAction *action) { [strongSelf presentInfoForRow:row]; }]];
+            }
+            UIAction *delete = [UIAction actionWithTitle:LOC(@"LIBRARY_DELETE")
+                image:[UIImage systemImageNamed:@"trash"] identifier:nil
+                handler:^(__unused UIAction *action) { [strongSelf confirmDeleteRow:row]; }];
+            delete.attributes = UIMenuElementAttributesDestructive;
+            [actions addObject:delete];
+            return [UIMenu menuWithTitle:row.title ?: @"" children:actions];
+        }];
+}
+
+- (void)collectionView:(UICollectionView *)collectionView
+    willPerformPreviewActionForMenuWithConfiguration:(UIContextMenuConfiguration *)configuration
+                                             animator:(id<UIContextMenuInteractionCommitAnimating>)animator {
+    NSIndexPath *indexPath = (NSIndexPath *)configuration.identifier;
+    if (![indexPath isKindOfClass:[NSIndexPath class]] || indexPath.item >= (NSInteger)self.rows.count) return;
+    YMLibraryRow *row = self.rows[indexPath.item];
+    __weak typeof(self) weakSelf = self;
+    [animator addCompletion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (row.isPlaylist) {
+            strongSelf.selectedPlaylistID = row.playlistID;
+            [strongSelf refreshTypeSelection];
+        } else {
+            [strongSelf playLibraryFileAtURL:[NSURL fileURLWithPath:row.path] row:row];
+        }
+    }];
+}
+
+// Swipe gestures are easy to trigger by accident, so deletion from swipe or
+// long-press asks first (the ellipsis menu keeps its existing behavior).
+- (void)confirmDeleteRow:(YMLibraryRow *)row {
+    NSString *message = row.isPlaylist
+        ? [YMLibraryHelpers localizedText:@"LIBRARY_DELETE_PLAYLIST_CONFIRM" fallback:@"The playlist will be deleted. Downloaded files stay in your library."]
+        : [YMLibraryHelpers localizedText:@"LIBRARY_DELETE_CONFIRM" fallback:@"This download will be deleted from your device."];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:row.title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_DELETE") style:UIAlertActionStyleDestructive
+        handler:^(__unused UIAlertAction *action) { [weakSelf deleteRow:row]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Swipe-right landing sheet: the two main actions, reusing existing handlers.
+- (void)showSwipeActionsForRow:(YMLibraryRow *)row sourceView:(UIView *)sourceView {
+    id parentResponder = self.hostParentResponder ?: self;
+    YTDefaultSheetController *sheet = [%c(YTDefaultSheetController) sheetControllerWithParentResponder:parentResponder];
+    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[%c(YTActionSheetAction) actionWithTitle:LOC(@"LIBRARY_SHARE")
+                                                    iconImage:[YMHelpers symbolImageInCanvas:@"square.and.arrow.up" canvasSize:24 pointSize:22 weight:UIImageSymbolWeightMedium]
+                                                        style:0
+                                                      handler:^(__unused YTActionSheetAction *action) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) YouModShareItem(fileURL, strongSelf, sourceView);
+    }]];
+    [sheet addAction:[%c(YTActionSheetAction) actionWithTitle:[YMLibraryHelpers localizedText:@"DOWNLOAD_LIBRARY_ADD_TO_PLAYLIST" fallback:@"Add to playlist"]
+                                                    iconImage:[YMHelpers symbolImageInCanvas:@"text.badge.plus" canvasSize:24 pointSize:22 weight:UIImageSymbolWeightMedium]
+                                                        style:0
+                                                      handler:^(__unused YTActionSheetAction *action) {
+        [weakSelf showPlaylistPickerForRow:row sourceView:sourceView];
+    }]];
+    [sheet presentFromView:sourceView animated:YES completion:nil];
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (![gestureRecognizer.name isEqualToString:@"ymLibrarySwipe"]) return YES;
+    if (self.isSelectionMode || self.collectionView.isDragging) return NO;
+    UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
+    YMLibraryVideoCell *cell = (YMLibraryVideoCell *)pan.view.superview;
+    NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
+    if (!indexPath || indexPath.item >= (NSInteger)self.rows.count) return NO;
+    if (self.rows[indexPath.item].isPlaylist) return NO; // playlist rows: long-press / lock button
+    CGPoint velocity = [pan velocityInView:pan.view];
+    CGPoint translation = [pan translationInView:pan.view];
+    BOOL horizontal = fabs(velocity.x) >= fabs(velocity.y) * 1.5
+        || (fabs(translation.x) > 4 && fabs(translation.x) >= fabs(translation.y) * 1.5);
+    if (!horizontal) return NO; // vertical: let the grid scroll
+    CGPoint point = [pan locationInView:cell.contentView];
+    if (CGRectContainsPoint(CGRectInset(cell.menuButton.frame, -6, -6), point)) return NO;
+    return YES;
+}
+
+- (void)handleCellSwipe:(UIPanGestureRecognizer *)pan {
+    YMLibraryVideoCell *cell = (YMLibraryVideoCell *)pan.view.superview;
+    if (![cell isKindOfClass:[YMLibraryVideoCell class]]) return;
+    const CGFloat threshold = 72;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.collectionView.panGestureRecognizer.enabled = NO; // grid must not scroll mid-swipe
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat dx = MAX(-110, MIN(110, [pan translationInView:pan.view].x));
+        cell.contentView.transform = CGAffineTransformMakeTranslation(dx, 0);
+        CGFloat reveal = MIN(fabs(dx) / threshold, 1.0);
+        cell.swipeDeleteIconView.alpha = dx < 0 ? reveal : 0;
+        cell.swipeActionsIconView.alpha = dx > 0 ? reveal : 0;
+        cell.backgroundColor = dx < 0 ? [UIColor systemRedColor]
+            : (dx > 0 ? [YMHelpers accentColor] : [YMLibraryStyle youTubeBackgroundColor]);
+    } else if (pan.state == UIGestureRecognizerStateEnded
+               || pan.state == UIGestureRecognizerStateCancelled
+               || pan.state == UIGestureRecognizerStateFailed) {
+        self.collectionView.panGestureRecognizer.enabled = YES;
+        CGFloat dx = [pan translationInView:pan.view].x;
+        NSIndexPath *indexPath = [self.collectionView indexPathForCell:cell];
+        YMLibraryRow *row = (pan.state == UIGestureRecognizerStateEnded && indexPath
+                             && indexPath.item < (NSInteger)self.rows.count && !self.isSelectionMode)
+            ? self.rows[indexPath.item] : nil;
+        [UIView animateWithDuration:0.2 animations:^{
+            cell.contentView.transform = CGAffineTransformIdentity;
+            cell.swipeDeleteIconView.alpha = 0;
+            cell.swipeActionsIconView.alpha = 0;
+        } completion:^(__unused BOOL finished) {
+            cell.backgroundColor = [YMLibraryStyle youTubeBackgroundColor];
+        }];
+        if (!row || row.isPlaylist) return;
+        if (dx <= -threshold) [self confirmDeleteRow:row];
+        else if (dx >= threshold) [self showSwipeActionsForRow:row sourceView:cell];
+    }
 }
 
 // Tap = play inside the app, with the currently displayed list (minus playlist
@@ -3758,8 +4274,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
     [self.allRows removeObject:row];
     [self.rows removeObjectAtIndex:indexPath.item];
     [self.collectionView deleteItemsAtIndexPaths:@[indexPath]];
-    self.emptyLabel.hidden = self.allRows.count > 0;
-    self.emptyIconView.hidden = self.allRows.count > 0;
+    [self updateEmptyState];
 }
 
 @end

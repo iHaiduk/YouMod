@@ -217,6 +217,36 @@
 "LIBRARY_RENAME_FAILED" = "Не удалось переименовать файл";
 "LIBRARY_NO_VIDEO_ID" = "Не удалось найти ID этого видео";
 
+"LIBRARY_PLAY" = "Воспроизвести";
+"LIBRARY_OPEN_PLAYLIST" = "Открыть плейлист";
+"LIBRARY_DELETE_CONFIRM" = "Эта загрузка будет удалена с устройства.";
+"LIBRARY_DELETE_PLAYLIST_CONFIRM" = "Плейлист будет удалён. Скачанные файлы останутся в библиотеке.";
+"LIBRARY_EMPTY_DETAIL" = "Откройте видео и нажмите кнопку скачивания в плеере. Готовые загрузки появятся здесь и будут играть офлайн.";
+"LIBRARY_EMPTY_OPEN_SETTINGS" = "Открыть настройки YouMod";
+"LIBRARY_EMPTY_PLAYLISTS_DETAIL" = "Группируйте загрузки в плейлисты, чтобы быстрее их находить.";
+"LIBRARY_EMPTY_PLAYLIST_TITLE" = "Этот плейлист пуст";
+"LIBRARY_EMPTY_PLAYLIST_DETAIL" = "Нажмите и удерживайте загрузку (или её меню «…») и выберите «Добавить в плейлист».";
+"LIBRARY_EMPTY_PRIVATE_TITLE" = "Пока ничего приватного";
+"LIBRARY_EMPTY_PRIVATE_DETAIL" = "Нажмите и удерживайте загрузку (или её меню «…») и выберите «Сделать приватным», чтобы спрятать её здесь за Face ID, Touch ID или код-паролем.";
+"LIBRARY_EMPTY_SEARCH_TITLE" = "Нет результатов по запросу «%@»";
+"LIBRARY_EMPTY_SEARCH_DETAIL" = "Проверьте написание или попробуйте другой запрос.";
+"LIBRARY_EMPTY_CLEAR_SEARCH" = "Сбросить поиск";
+"LIBRARY_EMPTY_VIDEOS_TITLE" = "Пока нет скачанных видео";
+"LIBRARY_EMPTY_SHORTS_TITLE" = "Пока нет скачанных Shorts";
+"LIBRARY_EMPTY_AUDIO_TITLE" = "Пока нет скачанного аудио";
+"LIBRARY_EMPTY_TYPE_DETAIL" = "Загрузки других типов по-прежнему во вкладке «Все».";
+"LIBRARY_EMPTY_SHOW_ALL" = "Показать все загрузки";
+"LIBRARY_EMPTY_FILED_TITLE" = "Здесь всё разложено";
+"LIBRARY_EMPTY_FILED_DETAIL" = "Ваши загрузки лежат в плейлистах или во вкладке «Приватное».";
+"ONBOARDING_TITLE" = "Добро пожаловать в YouMod";
+"ONBOARDING_SETTINGS" = "Настройки YouMod: кнопка-шестерёнка на этой вкладке или раздел YouMod в настройках YouTube.";
+"ONBOARDING_DOWNLOADS" = "Скачанное живёт на этой вкладке. Чтобы скачать, откройте видео и нажмите кнопку скачивания в плеере. Долгое нажатие или свайп по загрузке — дополнительные действия.";
+"ONBOARDING_DUAL_CAPTIONS" = "Двойные субтитры (оригинал + перевод): включаются в настройках YouMod в разделе «Плеер» или из меню кнопки субтитров в плеере.";
+"ONBOARDING_NOTIFICATIONS" = "Загрузки продолжаются в фоне. Разрешите уведомления — и YouMod сообщит, когда они завершатся.";
+"ONBOARDING_ENABLE_NOTIFICATIONS" = "Включить уведомления";
+"ONBOARDING_GOT_IT" = "Понятно";
+
+
 "LIBRARY_PLAYER_PREVIOUS" = "Предыдущее";
 "LIBRARY_PLAYER_NEXT" = "Следующее";
 "LIBRARY_PLAYER_SHUFFLE" = "Перемешать";

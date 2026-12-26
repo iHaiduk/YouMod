@@ -609,6 +609,8 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 @property (nonatomic, strong) UIView *watchProgressFillView;
 @property (nonatomic, strong) NSLayoutConstraint *watchProgressFillWidthConstraint;
 - (void)setWatchProgress:(double)progress;
+@property (nonatomic, strong) UIImageView *swipeDeleteIconView; // revealed behind contentView on swipe-left
+@property (nonatomic, strong) UIImageView *swipeActionsIconView; // revealed behind contentView on swipe-right
 @property (nonatomic, strong) UIView *selectionBox;
 @property (nonatomic, strong) UIImageView *selectionCheckView;
 // Called with the button itself so the sheet can anchor its iPad popover.
@@ -664,7 +666,7 @@ extern BOOL YouModLibrarySeekByInterval(CGFloat delta);
 @property (nonatomic, assign) BOOL pullArmed; // the pull crossed the trigger distance during the current drag
 @end
 
-@interface YMLibraryViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, UISearchBarDelegate>
+@interface YMLibraryViewController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegate, UISearchBarDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UICollectionView *collectionView;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) NSLayoutConstraint *searchBarTrailingToButtonsConstraint;
@@ -690,6 +692,10 @@ extern BOOL YouModLibrarySeekByInterval(CGFloat delta);
 @property (nonatomic, strong) YTQTMButton *addPlaylistButton;
 @property (nonatomic, strong) YTQTMButton *deletePlaylistButton;
 @property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, strong) UILabel *emptyDetailLabel;
+@property (nonatomic, strong) UIButton *emptyActionButton;
+@property (nonatomic, assign) NSInteger emptyActionKind; // 0 none, 1 settings, 2 create playlist, 3 clear search, 4 show all
+@property (nonatomic, assign) BOOL onboardingPresented;
 @property (nonatomic, strong) YMLibraryRefreshControl *refreshControl;
 @property (nonatomic, strong) UIView *downloadsPanel;
 @property (nonatomic, strong) UIStackView *downloadsStack;
