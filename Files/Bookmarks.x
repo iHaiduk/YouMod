@@ -813,7 +813,7 @@ static void YMBMPresentSavedConfirmation(NSString *message) {
 // right of the name/handle, above the View channel button.
 //
 // Placement is deliberately dumb and independent of the server content:
-// a fixed overlay on the profile controller's own view, right side, at
+// a fixed overlay on the window (see hit-testing note below), right side, at
 // name height derived only from the safe area. Earlier versions anchored
 // to the "View channel" button / section models; on device that put the
 // icon over the History videos, then hid it entirely (anchor outside the
@@ -856,6 +856,10 @@ static UICollectionView *YMBMFindCollectionView(UIView *view) {
 - (void)ymRefreshCount;
 @end
 @implementation YMBookmarksProfileIcon
+// The badge sticks out past the disc; taps on it must still hit us.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -6, -6), point);
+}
 - (void)ymRefreshCount {
     NSUInteger count = [YMBookmarks count];
     NSString *badge = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : nil;
@@ -883,6 +887,7 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
 @property (nonatomic, weak) UICollectionView *collection;
 @property (nonatomic) CGFloat firstOffsetY;
 @property (nonatomic) CGFloat maxDeltaY;
+@property (nonatomic) BOOL profileVisible;
 - (void)ymObserveCollection:(UICollectionView *)collection;
 @end
 @implementation YMBMProfileObserver
@@ -951,29 +956,40 @@ static void YMBMPositionProfileIcon(YTInnerTubeCollectionViewController *control
     if (icon.hidden != shouldHide)
         NSLog(@"[YouMod] bookmarks: profile icon %@ (browseID=%@ scrolled=%.0f)",
               shouldHide ? @"hidden" : @"shown", browseID, scrolled);
-    if (shouldHide) {
+    // The icon lives on the window, not in controller.view: on device
+    // it rendered correctly inside controller.view but taps opened the
+    // profile instead — the transparent account-header cell sits in a
+    // branch above controller.view, so the icon showed through it while
+    // the cell won hit-testing. On the window nothing in the app's own
+    // hierarchy can cover it. That also means it must be taken down
+    // whenever the profile is not the visible top screen.
+    UIWindow *window = root.window;
+    if (shouldHide || !window || !observer.profileVisible) {
         icon.hidden = YES;
         return;
     }
+    // A sheet presented by the profile or any ancestor covers the
+    // window overlay by being added after it. Do not hide (nothing
+    // would reliably unhide after a pageSheet dismiss) and do not
+    // re-front above it; on dismiss the icon is simply visible again.
+    for (UIViewController *vc = controller; vc; vc = vc.parentViewController)
+        if (vc.presentedViewController) return;
     // Right of the name/handle, above View channel: top pill ends around
     // safeTop+64, the name/handle block sits roughly safeTop+70..140,
     // View channel starts around safeTop+148. A 48pt icon at safeTop+80
     // is level with the name, clear of both. It travels with the header
     // for the first points of scroll, then hides (above).
-    // Fixed screen position, converted into root coordinates so the
-    // root view's own frame origin cannot shift it.
-    UIWindow *window = root.window;
-    CGFloat screenY = (window ? window.safeAreaInsets.top : root.safeAreaInsets.top)
-                      + 80 - MAX(-40, MIN(16, scrolled));
-    CGFloat screenX = (window ? window.bounds.size.width - window.safeAreaInsets.right
-                              : root.bounds.size.width - root.safeAreaInsets.right) - 16 - 48;
-    CGPoint rootOrigin = window ? [root convertPoint:CGPointZero toView:nil] : CGPointZero;
-    if (icon.superview != root) [root addSubview:icon];
-    CGRect frame = CGRectMake(screenX - rootOrigin.x, screenY - rootOrigin.y, 48, 48);
+    // Fixed screen position; the window is the superview, so window
+    // coordinates are the frame directly.
+    CGFloat screenY = window.safeAreaInsets.top + 80 - MAX(-40, MIN(16, scrolled));
+    CGFloat screenX = window.bounds.size.width - window.safeAreaInsets.right - 16 - 48;
+    if (icon.superview != window) [window addSubview:icon];
+    CGRect frame = CGRectMake(screenX, screenY, 48, 48);
     if (!CGRectEqualToRect(icon.frame, frame)) icon.frame = frame;
     icon.alpha = 1;
     icon.hidden = NO;
-    if (root.subviews.lastObject != icon) [root bringSubviewToFront:icon];
+    icon.userInteractionEnabled = YES;
+    if (window.subviews.lastObject != icon) [window bringSubviewToFront:icon];
 }
 
 static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controller) {
@@ -1009,6 +1025,9 @@ static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controlle
         icon.badgeLabel.textAlignment = NSTextAlignmentCenter;
         icon.badgeLabel.layer.cornerRadius = 9;
         icon.badgeLabel.layer.masksToBounds = YES;
+        icon.badgeLabel.userInteractionEnabled = NO;
+        icon.userInteractionEnabled = YES;
+        icon.exclusiveTouch = YES;
         icon.badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [icon addSubview:icon.badgeLabel];
         [NSLayoutConstraint activateConstraints:@[
@@ -1044,6 +1063,14 @@ static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controlle
 }
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
+    YMBMProfileObserver *observer = objc_getAssociatedObject(self, kYMBMProfileObserverKey);
+    if (!observer) {
+        observer = [YMBMProfileObserver new];
+        observer.controller = self;
+        objc_setAssociatedObject(self, kYMBMProfileObserverKey, observer,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    observer.profileVisible = YES;
     YMBMEnsureProfileIcon(self);
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -1061,8 +1088,21 @@ static void YMBMEnsureProfileIcon(YTInnerTubeCollectionViewController *controlle
     %orig;
     YMBMEnsureProfileIcon(self);
 }
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    // Window-level overlay: take it down with the profile, or it would
+    // float over whatever screen replaces it. Ensure re-adds on return.
+    YMBMProfileObserver *observer = objc_getAssociatedObject(self, kYMBMProfileObserverKey);
+    observer.profileVisible = NO;
+    YMBookmarksProfileIcon *icon = objc_getAssociatedObject(self, kYMBMProfileIconKey);
+    [icon removeFromSuperview];
+}
 %new
 - (void)ymBookmarksProfileIconTapped:(UIButton *)sender {
+    NSLog(@"[YouMod] bookmarks: profile icon tapped");
+    // Not hidden here: the presented sheet covers the window overlay,
+    // the presentedViewController guard stops re-fronting it above the
+    // sheet, and on dismiss it is simply visible again.
     [YMBookmarks presentListFromViewController:self];
 }
 %end
