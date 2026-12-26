@@ -234,6 +234,12 @@ static NSArray<YMDualCue *> *YMDualParseVTT(NSString *vtt) {
         cue.words = words;
         [cues addObject:cue];
     }
+    // Cue lookup assumes start order; downloaded VTT is sorted, but a
+    // hand-copied sidecar may not be.
+    [cues sortUsingComparator:^NSComparisonResult(YMDualCue *a, YMDualCue *b) {
+        return a.start < b.start ? NSOrderedAscending
+            : a.start > b.start ? NSOrderedDescending : NSOrderedSame;
+    }];
     return cues;
 }
 
@@ -372,7 +378,7 @@ static void YMDualFetch(YTPlayerViewController *player) {
 }
 
 // One shared format for both rows: size, weight, background.
-static void YMDualApplyStyle(void) {
+static void YMDualApplyStyleToLabels(NSArray *labels) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     if (![defaults boolForKey:@"YouModDualCaptionStyleV2"]) {
         [defaults setBool:YES forKey:@"YouModDualCaptionStyleV2"];
@@ -389,8 +395,7 @@ static void YMDualApplyStyle(void) {
         : weight == 2 ? UIFontWeightBold : UIFontWeightSemibold;
     NSInteger background = [defaults objectForKey:DualCaptionBackground]
         ? [defaults integerForKey:DualCaptionBackground] : 1;
-    for (YMDualCaptionLabel *label in @[YMDualLabel ?: [NSNull null],
-                                        YMDualOriginalLabel ?: [NSNull null]]) {
+    for (YMDualCaptionLabel *label in labels) {
         if (![label isKindOfClass:[YMDualCaptionLabel class]]) continue;
         label.font = [UIFont systemFontOfSize:size weight:fontWeight];
         switch (background) {
@@ -411,6 +416,11 @@ static void YMDualApplyStyle(void) {
                 break;
         }
     }
+}
+
+static void YMDualApplyStyle(void) {
+    YMDualApplyStyleToLabels(@[YMDualLabel ?: [NSNull null],
+                               YMDualOriginalLabel ?: [NSNull null]]);
 }
 
 static YMDualCaptionLabel *YMDualMakeLabel(NSString *xKey, NSString *yKey) {
@@ -1007,6 +1017,51 @@ static void YMDualTick(YTPlayerViewController *player) {
         YMDualShowRow(YMDualLabel, YMDualCues, time);
     else
         YMDualHideRow(YMDualLabel);
+}
+
+#pragma mark - Shared overlay API (downloaded-file player, YMLibrary.x)
+
+// The library player reuses this module's VTT parser, row labels, drag,
+// layout, style and word highlight for sidecar captions instead of
+// duplicating them. Cues are opaque to the caller (NSArray of the
+// private YMDualCue); labels are handed out as UILabel. Declared with
+// extern at each call site: Headers.h is not touched for this.
+NSString *YMDualTargetLanguageCode(void) { return YMDualTargetLanguage(); }
+NSString *YMDualBaseLanguageCode(NSString *code) { return YMDualBaseLang(code); }
+
+NSArray *YMDualCuesFromVTTData(NSData *data) {
+    if (data.length == 0) return nil;
+    NSString *vtt = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+        ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (vtt.length == 0) return nil;
+    NSArray<YMDualCue *> *cues = YMDualParseVTT(vtt);
+    return cues.count > 0 ? cues : nil;
+}
+
+// original=YES is the bottom row, NO the translation row; each keeps the
+// same dragged position and style settings as the online rows.
+UILabel *YMDualMakeCaptionLabel(BOOL original) {
+    return original ? YMDualMakeLabel(DualCaptionOriginalManualX, DualCaptionOriginalManualY)
+                    : YMDualMakeLabel(DualCaptionManualX, DualCaptionManualY);
+}
+
+void YMDualLayoutCaptionLabel(UILabel *label, BOOL original, UIView *host) {
+    if ([label isKindOfClass:[YMDualCaptionLabel class]])
+        YMDualEnsureRow((YMDualCaptionLabel *)label, original, host);
+}
+
+void YMDualApplyCaptionStyleToLabels(NSArray<UILabel *> *labels) {
+    YMDualApplyStyleToLabels(labels ?: @[]);
+}
+
+void YMDualShowCaptionRow(UILabel *label, NSArray *cues, NSTimeInterval time) {
+    if ([label isKindOfClass:[YMDualCaptionLabel class]])
+        YMDualShowRow((YMDualCaptionLabel *)label, cues, time);
+}
+
+void YMDualHideCaptionRow(UILabel *label) {
+    if ([label isKindOfClass:[YMDualCaptionLabel class]])
+        YMDualHideRow((YMDualCaptionLabel *)label);
 }
 
 %hook YTSingleVideoController

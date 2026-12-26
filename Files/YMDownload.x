@@ -1,11 +1,20 @@
 #import "Headers.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
+#import <objc/runtime.h>
 #import <os/log.h>
+
+// DualCaptions.x: picked translation language (nil = none) and base-lang
+// comparison ("en-US" -> "en"). Declared here, Headers.h stays untouched.
+extern NSString *YMDualTargetLanguageCode(void);
+extern NSString *YMDualBaseLanguageCode(NSString *code);
 
 #define YMDownloadLog(fmt, ...) os_log([YMDownloadHelpers logHandle], "[YouMod] " fmt, ##__VA_ARGS__)
 
 static BOOL gYMDownloadBusy = NO;
+// Bumped on every start/cancel so a stale async caption fetch from a
+// cancelled download cannot resurrect it (or hijack the next one).
+static NSUInteger gYMDownloadGeneration = 0;
 // Set by the download queue for the job it starts; both fire on the main queue.
 static void (^gYMDownloadProgressObserver)(float fraction);
 static void (^gYMDownloadFinishHandler)(BOOL success, NSString *error);
@@ -165,6 +174,202 @@ NSURL *YouModUniqueFileURL(NSString *fileName, NSString *extension) {
 NSURL *YouModTemporaryFileURL(NSString *extension) {
     NSString *name = [[NSUUID.UUID.UUIDString stringByAppendingPathExtension:extension] copy];
     return [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+}
+
+#pragma mark - Caption sidecars (dual captions in downloaded files)
+
+// Next to the muxed-in subtitle tracks, every downloaded caption track is
+// also kept as a sidecar the library player can draw as two overlay rows:
+//   <basename>.<lang>.vtt          one per track (lang lowercased,
+//                                   "-2", "-3" appended on a same-lang clash)
+//   <basename>.ymcaptions.json     {"version":1,"tracks":[{"file":...,
+//                                   "lang":...,"name":...,"role":...}]}
+// role is "original" (bottom row), "translation" (top row) or "extra"
+// (selected in the sheet beyond the two rows). The manifest is written
+// last, so its presence means the VTT files are complete; without it the
+// player falls back to scanning for <basename>.<lang>.vtt.
+static const void *kYMCaptionRoleKey = &kYMCaptionRoleKey;
+
+static void YMSetCaptionRole(YMCaptionTrack *track, NSString *role) {
+    objc_setAssociatedObject(track, kYMCaptionRoleKey, role, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static NSString *YMCaptionRole(YMCaptionTrack *track) {
+    return objc_getAssociatedObject(track, kYMCaptionRoleKey) ?: @"extra";
+}
+
+static NSString *YMSidecarSanitizedLang(NSString *code) {
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < code.length; i++) {
+        unichar c = [code characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
+            [out appendFormat:@"%C", c];
+        else if (c >= 'A' && c <= 'Z')
+            [out appendFormat:@"%C", (unichar)(c + 32)];
+        else
+            [out appendString:@"-"];
+    }
+    while ([out hasPrefix:@"-"]) [out deleteCharactersInRange:NSMakeRange(0, 1)];
+    while ([out hasSuffix:@"-"]) [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
+    return out.length > 0 ? out : @"und";
+}
+
+static NSURL *YMSidecarManifestURL(NSURL *videoURL) {
+    NSString *name = [videoURL.lastPathComponent.stringByDeletingPathExtension
+        stringByAppendingString:@".ymcaptions.json"];
+    return [videoURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:name];
+}
+
+// "<basename>.<lang>.vtt" with a plausible lang ("en", "zh-hans", "en-2").
+// The no-extra-dot rule keeps "Foo.bar.en.vtt" (sidecar of Foo.bar.mp4)
+// from being claimed by Foo.mp4.
+static NSString *YMSidecarLangFromFileName(NSString *fileName, NSString *basename) {
+    NSString *prefix = [basename stringByAppendingString:@"."];
+    if (fileName.length <= prefix.length + 4 ||
+        ![fileName hasPrefix:prefix] || ![fileName.lowercaseString hasSuffix:@".vtt"]) return nil;
+    NSString *lang = [fileName substringWithRange:
+        NSMakeRange(prefix.length, fileName.length - prefix.length - 4)];
+    NSArray<NSString *> *parts = [lang componentsSeparatedByString:@"-"];
+    for (NSUInteger i = 0; i < parts.count; i++) {
+        NSString *part = parts[i];
+        if (i == 0 ? (part.length < 2 || part.length > 3) : (part.length < 1 || part.length > 8))
+            return nil;
+        for (NSUInteger j = 0; j < part.length; j++) {
+            unichar c = [part characterAtIndex:j];
+            BOOL letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            BOOL digit = c >= '0' && c <= '9';
+            if (i == 0 ? !letter : !(letter || digit)) return nil;
+        }
+    }
+    return lang.lowercaseString;
+}
+
+static NSArray<NSDictionary *> *YMSidecarScannedTracks(NSURL *videoURL) {
+    NSString *basename = videoURL.lastPathComponent.stringByDeletingPathExtension;
+    NSMutableArray<NSDictionary *> *tracks = [NSMutableArray array];
+    for (NSString *name in [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:videoURL.URLByDeletingLastPathComponent.path error:nil]) {
+        NSString *lang = YMSidecarLangFromFileName(name, basename);
+        if (!lang) continue;
+        [tracks addObject:@{
+            @"path": [videoURL.URLByDeletingLastPathComponent.path stringByAppendingPathComponent:name],
+            @"lang": lang, @"name": @"", @"role": @"extra",
+        }];
+    }
+    [tracks sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"path"] compare:b[@"path"]];
+    }];
+    return tracks;
+}
+
+static NSArray<NSDictionary *> *YMSidecarManifestTracks(NSURL *videoURL) {
+    NSData *data = [NSData dataWithContentsOfURL:YMSidecarManifestURL(videoURL)];
+    NSDictionary *manifest = data.length
+        ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![manifest isKindOfClass:[NSDictionary class]] ||
+        ![manifest[@"tracks"] isKindOfClass:[NSArray class]]) return @[];
+    NSString *basename = videoURL.lastPathComponent.stringByDeletingPathExtension;
+    NSMutableArray<NSDictionary *> *tracks = [NSMutableArray array];
+    for (NSDictionary *entry in manifest[@"tracks"]) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSString *file = entry[@"file"];
+        // Plain sibling file name only: a manifest must never point the
+        // player (or delete/rename) outside the video's folder.
+        if (![file isKindOfClass:[NSString class]] || [file containsString:@"/"] ||
+            !YMSidecarLangFromFileName(file, basename)) continue;
+        NSString *path = [videoURL.URLByDeletingLastPathComponent.path
+            stringByAppendingPathComponent:file];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
+        [tracks addObject:@{
+            @"path": path,
+            @"lang": [entry[@"lang"] isKindOfClass:[NSString class]]
+                ? YMSidecarSanitizedLang(entry[@"lang"]) : YMSidecarLangFromFileName(file, basename),
+            @"name": [entry[@"name"] isKindOfClass:[NSString class]] ? entry[@"name"] : @"",
+            @"role": [entry[@"role"] isKindOfClass:[NSString class]] ? entry[@"role"] : @"extra",
+        }];
+    }
+    return tracks;
+}
+
+// Sidecar tracks for the library player: manifest first (it carries the
+// row roles), directory scan when there is no usable manifest.
+NSArray<NSDictionary *> *YMSidecarCaptionTracksForVideoURL(NSURL *videoURL) {
+    if (!videoURL) return @[];
+    NSArray<NSDictionary *> *tracks = YMSidecarManifestTracks(videoURL);
+    return tracks.count > 0 ? tracks : YMSidecarScannedTracks(videoURL);
+}
+
+// Every sidecar file belonging to the video (manifest entries plus scan
+// hits), for delete/rename so orphans do not survive either operation.
+static NSArray<NSDictionary *> *YMSidecarAllTracks(NSURL *videoURL) {
+    NSMutableDictionary<NSString *, NSDictionary *> *byPath = [NSMutableDictionary dictionary];
+    for (NSDictionary *track in YMSidecarScannedTracks(videoURL)) byPath[track[@"path"]] = track;
+    for (NSDictionary *track in YMSidecarManifestTracks(videoURL)) byPath[track[@"path"]] = track;
+    return byPath.allValues;
+}
+
+void YMDeleteSidecarCaptionsForVideoURL(NSURL *videoURL) {
+    if (!videoURL) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSDictionary *track in YMSidecarAllTracks(videoURL))
+        [fm removeItemAtPath:track[@"path"] error:nil];
+    [fm removeItemAtURL:YMSidecarManifestURL(videoURL) error:nil];
+}
+
+void YMMoveSidecarCaptionsForVideoURL(NSURL *oldVideoURL, NSURL *newVideoURL) {
+    if (!oldVideoURL || !newVideoURL) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *oldBase = oldVideoURL.lastPathComponent.stringByDeletingPathExtension;
+    NSString *newBase = newVideoURL.lastPathComponent.stringByDeletingPathExtension;
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    for (NSDictionary *track in YMSidecarAllTracks(oldVideoURL)) {
+        NSString *oldName = [track[@"path"] lastPathComponent];
+        NSString *newName = [newBase stringByAppendingString:
+            [oldName substringFromIndex:oldBase.length]];
+        NSString *newPath = [newVideoURL.URLByDeletingLastPathComponent.path
+            stringByAppendingPathComponent:newName];
+        [fm removeItemAtPath:newPath error:nil];   // stale orphan at the target
+        if (![fm moveItemAtPath:track[@"path"] toPath:newPath error:nil]) {
+            YMDownloadLog("sidecar move failed: %{public}@", oldName);
+            continue;
+        }
+        [entries addObject:@{@"file": newName, @"lang": track[@"lang"] ?: @"und",
+                             @"name": track[@"name"] ?: @"", @"role": track[@"role"] ?: @"extra"}];
+    }
+    [fm removeItemAtURL:YMSidecarManifestURL(oldVideoURL) error:nil];
+    if (entries.count == 0) return;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:
+        @{@"version": @1, @"tracks": entries} options:0 error:nil];
+    if (json) [json writeToURL:YMSidecarManifestURL(newVideoURL) atomically:YES];
+}
+
+// Copies the fetched VTT temp files next to the finished video and writes
+// the manifest. Best effort: a sidecar failure never fails the download.
+static void YMWriteSidecarCaptions(NSArray<YMCaptionTrack *> *subtitles, NSURL *outputURL) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *basename = outputURL.lastPathComponent.stringByDeletingPathExtension;
+    NSMutableSet<NSString *> *usedNames = [NSMutableSet set];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    for (YMCaptionTrack *track in subtitles) {
+        if (!track.localURL || ![fm fileExistsAtPath:track.localURL.path]) continue;
+        NSString *lang = YMSidecarSanitizedLang(track.languageCode);
+        NSString *fileName = [NSString stringWithFormat:@"%@.%@.vtt", basename, lang];
+        for (NSUInteger n = 2; [usedNames containsObject:fileName]; n++)
+            fileName = [NSString stringWithFormat:@"%@.%@-%lu.vtt", basename, lang, (unsigned long)n];
+        [usedNames addObject:fileName];
+        NSURL *dest = [outputURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:fileName];
+        [fm removeItemAtURL:dest error:nil];
+        if (![fm copyItemAtURL:track.localURL toURL:dest error:nil]) {
+            YMDownloadLog("sidecar copy failed: %{public}@", fileName);
+            continue;
+        }
+        [entries addObject:@{@"file": fileName, @"lang": lang,
+                             @"name": track.name ?: @"", @"role": YMCaptionRole(track)}];
+    }
+    if (entries.count == 0) return;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:
+        @{@"version": @1, @"tracks": entries} options:0 error:nil];
+    if (json && ![json writeToURL:YMSidecarManifestURL(outputURL) atomically:YES])
+        YMDownloadLog("sidecar manifest write failed for %{public}@", outputURL.lastPathComponent);
 }
 
 #pragma mark - Photos and sharing
@@ -380,11 +585,16 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
             }
         }
         if (success) {
+            BOOL toPhotos = destination == YMDownloadDestinationPhotos && video && YouModFileIsPhotosCompatible(output);
+            // Sidecars only for a file that stays in the library; the VTT
+            // temp files are deleted right below, so copy them out first.
+            // (A Photos download that falls back to the library keeps them.)
+            if (video && !toPhotos && subtitles.count > 0)
+                YMWriteSidecarCaptions(subtitles, output);
             [YMSABR clearPartialsForTrackFiles:temporaries];
             for (NSURL *url in temporaries) {
                 [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
             }
-            BOOL toPhotos = destination == YMDownloadDestinationPhotos && video && YouModFileIsPhotosCompatible(output);
             if (video && !toPhotos) [YMDownloadHelpers saveThumbnail:thumbnailURL alongsideVideo:output];
             if (!toPhotos) [YMDownloadHelpers recordLibraryDownloadTypeForFileURL:output isShorts:(isShorts && video != nil)];
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -432,10 +642,137 @@ void YMDownloadCancel(void) {
     [YMSABR cancelCurrent];
     YMDownloadNotifyFinished(NO, LOC(@"DOWNLOAD_CANCELLED"));
     gYMDownloadBusy = NO;
+    gYMDownloadGeneration++;
     gYMDownloadQuietFailure = NO;
     [gYMDownloadProgressView dismiss];
     gYMDownloadProgressView = nil;
     YouModSendToast(LOC(@"DOWNLOAD_CANCELLED"));
+}
+
+// Which caption tracks a video download carries, and in which row role.
+// Sheet-selected tracks always come along. With dual captions on and a
+// translation language picked, both rows are ensured: a missing
+// translation is added as the real track in that language when the
+// playing video is the one being downloaded, otherwise as timedtext
+// auto-translation (&tlang=) of the original track, exactly like the
+// online overlay; a missing original is added from the playing video.
+// Added tracks are muxed in and sidecar'd like selected ones. Any failure
+// here only loses a caption row, never the download.
+static NSArray<YMCaptionTrack *> *YMDownloadCaptionPlan(NSArray<YMCaptionTrack *> *selected,
+                                                         NSString *fileName) {
+    NSString *target = IS_ENABLED(DualCaptions) ? YMDualTargetLanguageCode() : nil;
+    NSMutableArray<YMCaptionTrack *> *plan = [NSMutableArray array];
+    for (YMCaptionTrack *track in selected) {
+        if (track.vttURL.length == 0) continue;
+        BOOL duplicate = NO;
+        for (YMCaptionTrack *kept in plan)
+            if ([kept.vttURL isEqualToString:track.vttURL]) { duplicate = YES; break; }
+        if (!duplicate) [plan addObject:track];
+    }
+    if (!target) {
+        for (NSUInteger i = 0; i < plan.count; i++)
+            YMSetCaptionRole(plan[i], i == 0 ? @"original" : @"extra");
+        return plan;
+    }
+    // All tracks of the playing video, but only when it IS this download:
+    // a queued job for another video must not inherit its caption URLs.
+    NSArray<YMCaptionTrack *> *playerTracks = nil;
+    NSString *activeLang = nil;
+    NSString *videoID = nil;
+    NSRange idRange = [fileName rangeOfString:@"\\[([A-Za-z0-9_-]{11})\\]$"
+                                      options:NSRegularExpressionSearch];
+    if (idRange.location != NSNotFound)
+        videoID = [fileName substringWithRange:NSMakeRange(idRange.location + 1, 11)];
+    YTPlayerViewController *player = YouModCurrentPlayerViewController;
+    NSString *playerVideoID = nil;
+    @try { playerVideoID = [player contentVideoID] ?: [player currentVideoID]; } @catch (id ex) {}
+    if (videoID.length > 0 && [playerVideoID isEqualToString:videoID]) {
+        @try { playerTracks = YMCaptionTracksFromPlayer(player); } @catch (id ex) {}
+        @try { activeLang = [[player.activeVideo activeCaptionTrack] languageCode]; } @catch (id ex) {}
+    }
+    YMCaptionTrack *translation = nil, *original = nil;
+    for (YMCaptionTrack *track in plan)
+        if ([YMDualBaseLanguageCode(track.languageCode) isEqualToString:YMDualBaseLanguageCode(target)])
+            { translation = track; break; }
+    for (YMCaptionTrack *track in plan)
+        if (track != translation && activeLang.length > 0 &&
+            [track.languageCode isEqualToString:activeLang]) { original = track; break; }
+    if (!original)
+        for (YMCaptionTrack *track in plan)
+            if (track != translation) { original = track; break; }
+    if (!translation) {
+        YMCaptionTrack *real = nil, *base = original;
+        for (YMCaptionTrack *track in playerTracks) {
+            if ([YMDualBaseLanguageCode(track.languageCode) isEqualToString:YMDualBaseLanguageCode(target)]) {
+                if (!real) real = track;
+            } else if (!base && activeLang.length > 0 &&
+                       [track.languageCode isEqualToString:activeLang]) {
+                base = track;
+            }
+        }
+        if (!base)
+            for (YMCaptionTrack *track in playerTracks)
+                if (![YMDualBaseLanguageCode(track.languageCode) isEqualToString:YMDualBaseLanguageCode(target)])
+                    { base = track; break; }
+        if (real && (original || base)) {
+            translation = real;
+            [plan addObject:real];
+        } else if (base) {
+            // No real track in the target language: auto-translate the
+            // original track with &tlang=, like the online second row.
+            YMCaptionTrack *synthesized = [YMCaptionTrack new];
+            synthesized.languageCode = target;
+            synthesized.name = [[NSLocale currentLocale] localizedStringForLanguageCode:target] ?: target;
+            synthesized.vttURL = [NSString stringWithFormat:@"%@&tlang=%@", base.vttURL, target];
+            translation = synthesized;
+            [plan addObject:synthesized];
+        }
+    }
+    if (!original && playerTracks.count > 0) {
+        // Fill in the original row (also the single-track case where the
+        // only track already is the target language: original row only).
+        for (YMCaptionTrack *track in playerTracks)
+            if (track != translation && activeLang.length > 0 &&
+                [track.languageCode isEqualToString:activeLang] &&
+                ![YMDualBaseLanguageCode(track.languageCode) isEqualToString:YMDualBaseLanguageCode(target)])
+                { original = track; break; }
+        if (!original)
+            for (YMCaptionTrack *track in playerTracks)
+                if (track != translation &&
+                    ![YMDualBaseLanguageCode(track.languageCode) isEqualToString:YMDualBaseLanguageCode(target)])
+                    { original = track; break; }
+        if (!original && !translation) original = playerTracks.firstObject;
+        if (original && ![plan containsObject:original]) [plan addObject:original];
+    }
+    for (YMCaptionTrack *track in plan)
+        YMSetCaptionRole(track, track == original ? @"original"
+            : track == translation ? @"translation" : @"extra");
+    return plan;
+}
+
+// One VTT fetch with a timeout, on a background queue. nil on any failure:
+// a caption row is optional, the download is not.
+static NSData *YMFetchCaptionData(NSURL *url) {
+    __block NSData *result = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+            // Timedtext answers errors with an HTML/empty body; only a
+            // body with cue timings is a caption track worth muxing.
+            if (!error && data.length > 0 && data.length < 32 * 1024 * 1024 &&
+                (status == 0 || status == 200) &&
+                [data rangeOfData:[@"-->" dataUsingEncoding:NSUTF8StringEncoding]
+                          options:0 range:NSMakeRange(0, data.length)].location != NSNotFound)
+                result = data;
+            dispatch_semaphore_signal(done);
+        }];
+    [task resume];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) != 0) {
+        [task cancel];
+        return nil;
+    }
+    return result;
 }
 
 void YMDownloadStart(YMFormat *video, NSArray<YMFormat *> *audioTracks, NSArray<YMCaptionTrack *> *captions,
@@ -463,6 +800,7 @@ void YMDownloadStart(YMFormat *video, NSArray<YMFormat *> *audioTracks, NSArray<
                 for (NSURL *url in existing) {
                     [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
                     [[NSFileManager defaultManager] removeItemAtURL:[[url URLByDeletingPathExtension] URLByAppendingPathExtension:@"jpg"] error:nil];
+                    YMDeleteSidecarCaptionsForVideoURL(url);
                 }
                 YMDownloadStart(video, audioTracks, captions, fileName, destination, thumbnailURL, isShorts, presenter);
             } actionTitle:LOC(@"DUPLICATE_DOWNLOAD_REPLACE") cancelTitle:LOC(@"CANCEL")];
@@ -473,6 +811,12 @@ void YMDownloadStart(YMFormat *video, NSArray<YMFormat *> *audioTracks, NSArray<
         }
     }
     gYMDownloadBusy = YES;
+    NSUInteger downloadGeneration = ++gYMDownloadGeneration;
+    // Decided now, while the playing video is still the one being
+    // downloaded; a Photos download keeps only the sheet-selected tracks
+    // (the file leaves the library, sidecars would be orphaned).
+    NSArray<YMCaptionTrack *> *captionPlan = (video && destination == YMDownloadDestinationFiles)
+        ? YMDownloadCaptionPlan(captions, fileName) : captions;
     gYMDownloadMeter = [YMProgressMeter new];
     unsigned long long expectedTotal = video ? (unsigned long long)video.contentLength : 0;
     for (YMFormat *track in audioTracks) expectedTotal += (unsigned long long)track.contentLength;
@@ -505,41 +849,54 @@ void YMDownloadStart(YMFormat *video, NSArray<YMFormat *> *audioTracks, NSArray<
                 [YMDownloadHelpers failWithMessage:err temporaries:@[]];
                 return;
             }
-            NSMutableArray<YMCaptionTrack *> *localCaptions = [NSMutableArray array];
-            for (YMCaptionTrack *t in captions) {
-                if (t.vttURL.length == 0) continue;
-                NSURL *remote = [NSURL URLWithString:t.vttURL];
-                if (!remote) continue;
-                NSData *data = [NSData dataWithContentsOfURL:remote];
-                if (data.length == 0) continue;
-                NSURL *tmp = YouModTemporaryFileURL(@"vtt");
-                if ([data writeToURL:tmp atomically:YES]) {
-                    t.localURL = tmp;
-                    [localCaptions addObject:t];
+            // Caption VTTs are fetched off the main queue (this completion
+            // runs on it): a slow timedtext answer must not freeze the UI,
+            // and a failed track only loses its row, never the download.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSMutableArray<YMCaptionTrack *> *localCaptions = [NSMutableArray array];
+                for (YMCaptionTrack *t in captionPlan) {
+                    if (t.vttURL.length == 0) continue;
+                    NSURL *remote = [NSURL URLWithString:t.vttURL];
+                    if (!remote) continue;
+                    NSData *data = YMFetchCaptionData(remote);
+                    if (data.length == 0) continue;
+                    NSURL *tmp = YouModTemporaryFileURL(@"vtt");
+                    if ([data writeToURL:tmp atomically:YES]) {
+                        t.localURL = tmp;
+                        [localCaptions addObject:t];
+                    }
                 }
-            }
-            NSMutableArray<NSURL *> *audioURLs = [NSMutableArray arrayWithObject:audioURL];
-            completedBeforePhase += (unsigned long long)video.contentLength + (unsigned long long)audio.contentLength;
-            __block NSUInteger nextAudio = 1;
-            NSMutableArray *nextBox = [NSMutableArray arrayWithObject:[NSNull null]];
-            void (^downloadNextAudio)(void) = ^{
-                if (nextAudio >= audioTracks.count) {
-                    [YMDownloadHelpers muxAndFinishWithVideoURL:videoURL audioURLs:audioURLs subtitles:localCaptions fileName:fileName video:video audioFormats:audioTracks destination:destination thumbnailURL:thumbnailURL isShorts:isShorts presenter:presenter];
-                    return;
-                }
-                YMFormat *next = audioTracks[nextAudio++];
-                [YMSABR downloadAudioItag:next.itag audioStream:next.source progress:^(float fraction, unsigned long long bytes) {
-                    reportProgress(fraction, completedBeforePhase + bytes, YES);
-                } completion:^(NSURL *url, NSString *error) {
-                    if (!url || error) { [YMDownloadHelpers failWithMessage:error temporaries:audioURLs]; return; }
-                    completedBeforePhase += (unsigned long long)next.contentLength;
-                    [audioURLs addObject:url];
-                    id next = nextBox.firstObject;
-                    if (next != [NSNull null]) ((void (^)(void))next)();
-                }];
-            };
-            nextBox[0] = [downloadNextAudio copy];
-            downloadNextAudio();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!gYMDownloadBusy || downloadGeneration != gYMDownloadGeneration) {
+                        // Cancelled (or superseded) while fetching captions.
+                        for (YMCaptionTrack *t in localCaptions)
+                            [[NSFileManager defaultManager] removeItemAtURL:t.localURL error:nil];
+                        return;
+                    }
+                    NSMutableArray<NSURL *> *audioURLs = [NSMutableArray arrayWithObject:audioURL];
+                    completedBeforePhase += (unsigned long long)video.contentLength + (unsigned long long)audio.contentLength;
+                    __block NSUInteger nextAudio = 1;
+                    NSMutableArray *nextBox = [NSMutableArray arrayWithObject:[NSNull null]];
+                    void (^downloadNextAudio)(void) = ^{
+                        if (nextAudio >= audioTracks.count) {
+                            [YMDownloadHelpers muxAndFinishWithVideoURL:videoURL audioURLs:audioURLs subtitles:localCaptions fileName:fileName video:video audioFormats:audioTracks destination:destination thumbnailURL:thumbnailURL isShorts:isShorts presenter:presenter];
+                            return;
+                        }
+                        YMFormat *next = audioTracks[nextAudio++];
+                        [YMSABR downloadAudioItag:next.itag audioStream:next.source progress:^(float fraction, unsigned long long bytes) {
+                            reportProgress(fraction, completedBeforePhase + bytes, YES);
+                        } completion:^(NSURL *url, NSString *error) {
+                            if (!url || error) { [YMDownloadHelpers failWithMessage:error temporaries:audioURLs]; return; }
+                            completedBeforePhase += (unsigned long long)next.contentLength;
+                            [audioURLs addObject:url];
+                            id next = nextBox.firstObject;
+                            if (next != [NSNull null]) ((void (^)(void))next)();
+                        }];
+                    };
+                    nextBox[0] = [downloadNextAudio copy];
+                    downloadNextAudio();
+                });
+            });
         }];
     } else {
         __block NSMutableArray<NSURL *> *audioURLs = [NSMutableArray array];

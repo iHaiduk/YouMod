@@ -1,6 +1,21 @@
 #import "Headers.h"
 #import <UserNotifications/UserNotifications.h>
 
+// Dual captions in downloaded files: sidecar discovery/lifecycle lives in
+// YMDownload.x, the VTT parser + overlay rows in DualCaptions.x (cues are
+// opaque here). Declared at the call site, Headers.h stays untouched.
+extern NSArray<NSDictionary *> *YMSidecarCaptionTracksForVideoURL(NSURL *videoURL);
+extern void YMDeleteSidecarCaptionsForVideoURL(NSURL *videoURL);
+extern void YMMoveSidecarCaptionsForVideoURL(NSURL *oldVideoURL, NSURL *newVideoURL);
+extern NSString *YMDualTargetLanguageCode(void);
+extern NSString *YMDualBaseLanguageCode(NSString *code);
+extern NSArray *YMDualCuesFromVTTData(NSData *data);
+extern UILabel *YMDualMakeCaptionLabel(BOOL original);
+extern void YMDualLayoutCaptionLabel(UILabel *label, BOOL original, UIView *host);
+extern void YMDualApplyCaptionStyleToLabels(NSArray<UILabel *> *labels);
+extern void YMDualShowCaptionRow(UILabel *label, NSArray *cues, NSTimeInterval time);
+extern void YMDualHideCaptionRow(UILabel *label);
+
 // Library helpers: data store, text/format, thumbnails and media info.
 @implementation YMLibraryHelpers
 
@@ -689,11 +704,18 @@ static void YMLibraryInstallBackgroundObservers(void) {
 // Restores the fullscreen player when the PiP expand button is tapped. The modal
 // can be gone by then (e.g. the library screen was rebuilt while in PiP), so
 // re-present onto the topmost view controller instead of leaving a blank screen.
+@interface YMLibraryPlayerController ()
+- (void)handlePiPStarted:(UIViewController *)playerVC;
+@end
+
 @implementation YMLibraryPlayerPiPDelegate
 // Callbacks from a superseded player VC (a new playback started while the
 // old one was still in PiP) must not touch the new player's state.
 - (void)playerViewControllerDidStartPictureInPicture:(AVPlayerViewController *)playerViewController {
-    if (playerViewController == ymLibraryPlayerVC) ymLibraryPiPActive = YES;
+    if (playerViewController == ymLibraryPlayerVC) {
+        ymLibraryPiPActive = YES;
+        [[YMLibraryPlayerController sharedController] handlePiPStarted:playerViewController];
+    }
 }
 - (void)playerViewControllerDidStopPictureInPicture:(AVPlayerViewController *)playerViewController {
     if (playerViewController == ymLibraryPlayerVC) ymLibraryPiPActive = NO;
@@ -778,6 +800,27 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, strong) UIImageView *audioArtworkView;
 @property (nonatomic, strong) UILabel *audioTitleLabel;
 @property (nonatomic, strong) NSTimer *overlayFadeTimer;
+// Sidecar dual captions (see loadSidecarCaptionsForRow:): chosen row
+// tracks for the current file, their parsed cues (opaque, DualCaptions.x)
+// and the overlay labels. sidecarOverlayEnabled is the menu toggle,
+// reset to YES for every new playback session.
+@property (nonatomic, strong) NSDictionary *sidecarOriginalTrack;
+@property (nonatomic, strong) NSDictionary *sidecarTranslationTrack;
+@property (nonatomic, strong) NSArray *sidecarOriginalCues;
+@property (nonatomic, strong) NSArray *sidecarTranslationCues;
+@property (nonatomic, strong) UILabel *sidecarOriginalLabel;
+@property (nonatomic, strong) UILabel *sidecarTranslationLabel;
+@property (nonatomic, strong) id sidecarPeriodicObserver;
+@property (nonatomic, assign) NSUInteger sidecarGeneration;
+@property (nonatomic, assign) BOOL sidecarOverlayEnabled;
+- (void)loadSidecarCaptionsForRow:(YMLibraryRow *)row;
+- (void)clearSidecarCaptions;
+- (BOOL)sidecarCaptionsActive;
+- (void)refreshSidecarCaptions;
+- (void)applySidecarNativeSelectionForItem:(AVPlayerItem *)item;
+- (void)restoreNativeSubtitleSelection;
+- (void)installSidecarPeriodicObserver;
+- (void)removeSidecarPeriodicObserver;
 @end
 
 @implementation YMLibraryPlayerViewController
@@ -809,6 +852,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         _index = -1;
         float savedRate = [[NSUserDefaults standardUserDefaults] floatForKey:kYMLibraryPlaybackRateDefaultsKey];
         _playbackRate = (savedRate >= 0.5f && savedRate <= 2.0f) ? savedRate : 1.0f;
+        _sidecarOverlayEnabled = YES;
         _remoteTargets = [NSMutableArray array];
         _savedCommandStates = [NSMutableArray array];
     }
@@ -906,6 +950,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     self.player = player;
     ymLibraryPlayerVC = playerVC;
     ymLibraryPlayer = player;
+    _sidecarOverlayEnabled = YES;
     ymLibraryPlayerDetached = NO;
     ymLibraryPiPActive = NO;
     ymLibraryPlaybackSuppressed = NO;
@@ -933,6 +978,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     if (!self.active || playerVC != self.playerVC) return;
     self.dismissedWhilePiP = NO;
     [self pokeOverlay];
+    [self refreshSidecarCaptions];   // relayout after fullscreen/PiP restore
 }
 
 - (void)handlePlayerVCDismissed:(UIViewController *)playerVC {
@@ -946,10 +992,39 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     [self teardown];
 }
 
+// The overlay rows live in contentOverlayView, which PiP does not show:
+// hand PiP the native original track, take it back when PiP ends.
+- (void)handlePiPStarted:(UIViewController *)playerVC {
+    if (!self.active || playerVC != self.playerVC) return;
+    if (!self.sidecarOverlayEnabled ||
+        (!self.sidecarOriginalTrack && !self.sidecarTranslationTrack)) return;
+    AVPlayerItem *item = self.player.currentItem;
+    AVMediaSelectionGroup *group = item ? [self legibleGroupForItem:item] : nil;
+    if (!group) return;
+    AVMediaSelectionOption *pick = nil;
+    for (AVMediaSelectionOption *option in group.options) {
+        NSString *lang = option.locale.languageCode ?: @"";
+        if (self.sidecarOriginalTrack &&
+            [YMDualBaseLanguageCode(lang) isEqualToString:YMDualBaseLanguageCode(self.sidecarOriginalTrack[@"lang"])]) {
+            pick = option;
+            break;
+        }
+        if (!pick && !(self.sidecarTranslationTrack &&
+            [YMDualBaseLanguageCode(lang) isEqualToString:YMDualBaseLanguageCode(self.sidecarTranslationTrack[@"lang"])]))
+            pick = option;
+    }
+    [item selectMediaOption:pick ?: group.defaultOption inMediaSelectionGroup:group];
+}
+
 - (void)handlePiPStopped:(UIViewController *)playerVC {
     if (!self.active || playerVC != self.playerVC) return;
     // Restore re-presents the player before PiP stops; only a player that is gone for good ends here.
-    if (self.dismissedWhilePiP || !self.playerVC.presentingViewController) [self teardown];
+    if (self.dismissedWhilePiP || !self.playerVC.presentingViewController) {
+        [self teardown];
+    } else {
+        [self applySidecarNativeSelectionForItem:self.player.currentItem];
+        [self refreshSidecarCaptions];
+    }
 }
 
 - (void)teardown {
@@ -966,6 +1041,11 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     if (@available(iOS 13.0, *)) [MPNowPlayingInfoCenter defaultCenter].playbackState = MPNowPlayingPlaybackStateStopped;
     [self.overlayFadeTimer invalidate];
     self.overlayFadeTimer = nil;
+    [self clearSidecarCaptions];
+    [self.sidecarOriginalLabel removeFromSuperview];
+    [self.sidecarTranslationLabel removeFromSuperview];
+    self.sidecarOriginalLabel = nil;
+    self.sidecarTranslationLabel = nil;
     ymLibraryPlayer = nil;
     ymLibraryPlayerVC = nil;
     ymLibraryKeepAlive = NO;
@@ -1165,6 +1245,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         self.lastObservedTime = resume;
     }
     [self loadMediaSelectionForItem:item];
+    [self loadSidecarCaptionsForRow:row];
     [self refreshOverlay];
     [self updateNowPlaying];
     if (autoplay) [self play];
@@ -1177,6 +1258,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.active || strongSelf.player.currentItem != item) return;
             [strongSelf applySubtitlePreferenceToItem:item];
+            [strongSelf applySidecarNativeSelectionForItem:item];
             [strongSelf rebuildMenu];
         });
     }];
@@ -1201,6 +1283,219 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             return;
         }
     }
+}
+
+#pragma mark - Sidecar dual captions
+
+// Downloaded files with caption sidecars (<basename>.<lang>.vtt +
+// manifest, written by YMDownload.x) get the online dual-caption overlay:
+// original row at the bottom, translation at the top, same style, drag
+// positions and word highlight. Without sidecars nothing changes and the
+// muxed-in tracks stay AVPlayer's. With both rows ours, the native
+// legible track is deselected so it never duplicates a row; with a
+// single sidecar row, a native track in another language fills the
+// other row instead of duplicating ours.
+- (BOOL)sidecarCaptionsActive {
+    return self.sidecarOverlayEnabled &&
+        (self.sidecarOriginalCues.count > 0 || self.sidecarTranslationCues.count > 0);
+}
+
+- (void)clearSidecarCaptions {
+    self.sidecarGeneration++;
+    self.sidecarOriginalTrack = nil;
+    self.sidecarTranslationTrack = nil;
+    self.sidecarOriginalCues = nil;
+    self.sidecarTranslationCues = nil;
+    YMDualHideCaptionRow(self.sidecarOriginalLabel);
+    YMDualHideCaptionRow(self.sidecarTranslationLabel);
+    [self removeSidecarPeriodicObserver];
+}
+
+- (void)loadSidecarCaptionsForRow:(YMLibraryRow *)row {
+    [self clearSidecarCaptions];
+    if (!row || row.isAudio || row.path.length == 0) return;
+    NSArray<NSDictionary *> *tracks =
+        YMSidecarCaptionTracksForVideoURL([NSURL fileURLWithPath:row.path]);
+    if (tracks.count == 0) return;
+    NSString *target = YMDualTargetLanguageCode();
+    NSDictionary *translation = nil, *original = nil;
+    // A track in the currently picked translation language wins the top
+    // row, then the manifest role, then any second selected track.
+    if (target)
+        for (NSDictionary *track in tracks)
+            if ([YMDualBaseLanguageCode(track[@"lang"]) isEqualToString:YMDualBaseLanguageCode(target)])
+                { translation = track; break; }
+    if (!translation)
+        for (NSDictionary *track in tracks)
+            if ([track[@"role"] isEqualToString:@"translation"]) { translation = track; break; }
+    for (NSDictionary *track in tracks)
+        if (track != translation && [track[@"role"] isEqualToString:@"original"])
+            { original = track; break; }
+    if (!original)
+        for (NSDictionary *track in tracks)
+            if (track != translation) { original = track; break; }
+    if (!translation && original)
+        for (NSDictionary *track in tracks)
+            if (track != original) { translation = track; break; }
+    // Two tracks in one language (manual + auto) would show the same
+    // text twice: keep the original row only.
+    if (original && translation &&
+        [YMDualBaseLanguageCode(original[@"lang"]) isEqualToString:YMDualBaseLanguageCode(translation[@"lang"])])
+        translation = nil;
+    if (!original && !translation) return;
+    self.sidecarOriginalTrack = original;
+    self.sidecarTranslationTrack = translation;
+    // Deselect/adjust the native track right away so the muxed-in row
+    // does not flash under ours while the VTTs parse.
+    [self applySidecarNativeSelectionForItem:self.player.currentItem];
+    NSUInteger generation = self.sidecarGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *originalCues = original
+            ? YMDualCuesFromVTTData([NSData dataWithContentsOfFile:original[@"path"]]) : nil;
+        NSArray *translationCues = translation
+            ? YMDualCuesFromVTTData([NSData dataWithContentsOfFile:translation[@"path"]]) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.active ||
+                strongSelf.sidecarGeneration != generation ||
+                strongSelf.currentRow != row) return;
+            if (!originalCues && !translationCues) {
+                // Unreadable sidecars: back to plain native subtitles.
+                [strongSelf clearSidecarCaptions];
+                [strongSelf restoreNativeSubtitleSelection];
+                [strongSelf rebuildMenu];
+                return;
+            }
+            strongSelf.sidecarOriginalCues = originalCues;
+            strongSelf.sidecarTranslationCues = translationCues;
+            if (strongSelf.sidecarOverlayEnabled) {
+                [strongSelf applySidecarNativeSelectionForItem:strongSelf.player.currentItem];
+                [strongSelf installSidecarPeriodicObserver];
+                [strongSelf refreshSidecarCaptions];
+            }
+            [strongSelf rebuildMenu];
+        });
+    });
+}
+
+// Keeps AVPlayer's own legible render from duplicating an overlay row.
+- (void)applySidecarNativeSelectionForItem:(AVPlayerItem *)item {
+    if (!item || !self.sidecarOverlayEnabled ||
+        (!self.sidecarOriginalTrack && !self.sidecarTranslationTrack)) return;
+    AVMediaSelectionGroup *group = [self legibleGroupForItem:item];
+    if (!group) return;   // not loaded yet; re-applied when the item is ready
+    if (self.sidecarOriginalTrack && self.sidecarTranslationTrack) {
+        [item selectMediaOption:nil inMediaSelectionGroup:group];
+        return;
+    }
+    // One overlay row: pair it with a native track in another language
+    // (preferring the picked translation next to our original row).
+    NSDictionary *sidecar = self.sidecarOriginalTrack ?: self.sidecarTranslationTrack;
+    NSString *preferred = self.sidecarOriginalTrack ? YMDualTargetLanguageCode() : nil;
+    AVMediaSelectionOption *pick = nil;
+    for (AVMediaSelectionOption *option in group.options) {
+        NSString *lang = option.locale.languageCode ?: @"";
+        if ([YMDualBaseLanguageCode(lang) isEqualToString:YMDualBaseLanguageCode(sidecar[@"lang"])])
+            continue;
+        if (preferred &&
+            [YMDualBaseLanguageCode(lang) isEqualToString:YMDualBaseLanguageCode(preferred)]) {
+            pick = option;
+            break;
+        }
+        if (!pick) pick = option;
+    }
+    [item selectMediaOption:pick inMediaSelectionGroup:group];
+}
+
+// Overlay off (menu) or sidecars unusable: the user's native subtitle
+// choice applies again, or the system default when never touched.
+- (void)restoreNativeSubtitleSelection {
+    AVPlayerItem *item = self.player.currentItem;
+    if (!item) return;
+    if (self.subtitlePreference) {
+        [self applySubtitlePreferenceToItem:item];
+        return;
+    }
+    AVMediaSelectionGroup *group = [self legibleGroupForItem:item];
+    if (group) [item selectMediaOption:group.defaultOption inMediaSelectionGroup:group];
+}
+
+- (void)setSidecarOverlayEnabled:(BOOL)enabled {
+    if (_sidecarOverlayEnabled == enabled) return;
+    _sidecarOverlayEnabled = enabled;
+    if (enabled) {
+        [self applySidecarNativeSelectionForItem:self.player.currentItem];
+        if ([self sidecarCaptionsActive]) [self installSidecarPeriodicObserver];
+        [self refreshSidecarCaptions];
+    } else {
+        YMDualHideCaptionRow(self.sidecarOriginalLabel);
+        YMDualHideCaptionRow(self.sidecarTranslationLabel);
+        [self removeSidecarPeriodicObserver];
+        [self restoreNativeSubtitleSelection];
+    }
+    [self rebuildMenu];
+}
+
+// 0.1s tick while the overlay is up: cue changes and word highlight stay
+// in sync through pause (refresh on rate change), scrub and seek (the
+// observer fires on the new time; seek completion refreshes too).
+- (void)installSidecarPeriodicObserver {
+    if (self.sidecarPeriodicObserver || !self.player) return;
+    __weak typeof(self) weakSelf = self;
+    self.sidecarPeriodicObserver =
+        [self.player addPeriodicTimeObserverForInterval:CMTimeMake(1, 10)
+                                                  queue:dispatch_get_main_queue()
+                                             usingBlock:^(__unused CMTime time) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf && strongSelf.active) [strongSelf refreshSidecarCaptions];
+        }];
+}
+
+- (void)removeSidecarPeriodicObserver {
+    if (!self.sidecarPeriodicObserver) return;
+    if (self.player) [self.player removeTimeObserver:self.sidecarPeriodicObserver];
+    self.sidecarPeriodicObserver = nil;
+}
+
+- (void)refreshSidecarCaptions {
+    if (!self.active || !self.playerVC) return;
+    if (![self sidecarCaptionsActive]) {
+        YMDualHideCaptionRow(self.sidecarOriginalLabel);
+        YMDualHideCaptionRow(self.sidecarTranslationLabel);
+        return;
+    }
+    UIView *host = self.playerVC.contentOverlayView;
+    if (!host) return;
+    if (self.sidecarOriginalCues && !self.sidecarOriginalLabel)
+        self.sidecarOriginalLabel = YMDualMakeCaptionLabel(YES);
+    if (self.sidecarTranslationCues && !self.sidecarTranslationLabel)
+        self.sidecarTranslationLabel = YMDualMakeCaptionLabel(NO);
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    if (self.sidecarOriginalCues && self.sidecarOriginalLabel) {
+        YMDualLayoutCaptionLabel(self.sidecarOriginalLabel, YES, host);
+        [labels addObject:self.sidecarOriginalLabel];
+    }
+    if (self.sidecarTranslationCues && self.sidecarTranslationLabel) {
+        YMDualLayoutCaptionLabel(self.sidecarTranslationLabel, NO, host);
+        [labels addObject:self.sidecarTranslationLabel];
+    }
+    YMDualApplyCaptionStyleToLabels(labels);
+    double time = CMTimeGetSeconds(self.player.currentTime);
+    if (!isfinite(time) || time < 0) time = 0;
+    if (self.sidecarOriginalCues)
+        YMDualShowCaptionRow(self.sidecarOriginalLabel, self.sidecarOriginalCues, time);
+    else
+        YMDualHideCaptionRow(self.sidecarOriginalLabel);
+    if (self.sidecarTranslationCues)
+        YMDualShowCaptionRow(self.sidecarTranslationLabel, self.sidecarTranslationCues, time);
+    else
+        YMDualHideCaptionRow(self.sidecarTranslationLabel);
+    // Layout brings the rows to the front; the queue controls and the
+    // conversion spinner stay clickable/visible above them.
+    if (self.overlayBar) [host bringSubviewToFront:self.overlayBar];
+    if (self.convertingView && !self.convertingView.hidden)
+        [host bringSubviewToFront:self.convertingView];
 }
 
 #pragma mark - Transport
@@ -1240,6 +1535,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.active) return;
         strongSelf.lastObservedTime = target;
+        [strongSelf refreshSidecarCaptions];
         if (wasPlaying && strongSelf.player.rate == 0) [strongSelf play];
         [strongSelf saveCurrentPosition];
         [strongSelf updateNowPlaying];
@@ -1292,6 +1588,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             [strongSelf saveCurrentPosition];
         }
         strongSelf.lastObservedTime = seconds;
+        [strongSelf refreshSidecarCaptions];
         if (++strongSelf.saveTick >= 5) {
             strongSelf.saveTick = 0;
             [strongSelf saveCurrentPosition];
@@ -1330,6 +1627,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         } else {
             [self saveCurrentPosition];
         }
+        [self refreshSidecarCaptions];
         [self updateNowPlaying];
     } else if (context == kYMLibraryTimeControlContext) {
         if (!self.active) return;
@@ -1340,6 +1638,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         if (item != self.observedItem) return; // stale item from a previous load
         if (item.status == AVPlayerItemStatusReadyToPlay) {
             [self applySubtitlePreferenceToItem:item];
+            [self applySidecarNativeSelectionForItem:item];
+            [self refreshSidecarCaptions];
             [self rebuildMenu];
             [self updateNowPlaying];
         } else if (item.status == AVPlayerItemStatusFailed && self.active) {
@@ -1740,6 +2040,21 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     NSMutableArray<UIMenuElement *> *subtitleActions = [NSMutableArray array];
     AVPlayerItem *item = self.player.currentItem;
     AVMediaSelectionGroup *group = item ? [self legibleGroupForItem:item] : nil;
+    // Sidecar dual captions sit above the native tracks: picking a native
+    // track (or Off) turns the overlay off, picking Dual turns it back on.
+    BOOL hasSidecar = self.sidecarOriginalTrack != nil || self.sidecarTranslationTrack != nil;
+    BOOL overlayOn = hasSidecar && self.sidecarOverlayEnabled;
+    if (hasSidecar) {
+        UIAction *dualAction = [UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_DUAL_CAPTIONS" fallback:@"Dual captions"]
+                                                   image:nil identifier:nil handler:^(__unused UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.sidecarOverlayEnabled = !strongSelf.sidecarOverlayEnabled;
+            [strongSelf pokeOverlay];
+        }];
+        dualAction.state = overlayOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [subtitleActions addObject:dualAction];
+    }
     if (group.options.count > 0) {
         AVMediaSelectionOption *selected = [item.currentMediaSelection selectedMediaOptionInMediaSelectionGroup:group];
         UIAction *offAction = [UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SUBTITLES_OFF" fallback:@"Off"]
@@ -1747,12 +2062,13 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.subtitlePreference = @"";
+            strongSelf.sidecarOverlayEnabled = NO;
             [strongSelf.player.currentItem selectMediaOption:nil
                                        inMediaSelectionGroup:[strongSelf legibleGroupForItem:strongSelf.player.currentItem]];
             [strongSelf rebuildMenu];
             [strongSelf pokeOverlay];
         }];
-        offAction.state = selected == nil ? UIMenuElementStateOn : UIMenuElementStateOff;
+        offAction.state = !overlayOn && selected == nil ? UIMenuElementStateOn : UIMenuElementStateOff;
         [subtitleActions addObject:offAction];
         for (AVMediaSelectionOption *option in group.options) {
             UIAction *action = [UIAction actionWithTitle:option.displayName ?: @""
@@ -1760,15 +2076,16 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
                 strongSelf.subtitlePreference = option.locale.languageCode ?: option.displayName;
+                strongSelf.sidecarOverlayEnabled = NO;
                 [strongSelf.player.currentItem selectMediaOption:option
                                            inMediaSelectionGroup:[strongSelf legibleGroupForItem:strongSelf.player.currentItem]];
                 [strongSelf rebuildMenu];
                 [strongSelf pokeOverlay];
             }];
-            action.state = option == selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+            action.state = !overlayOn && option == selected ? UIMenuElementStateOn : UIMenuElementStateOff;
             [subtitleActions addObject:action];
         }
-    } else {
+    } else if (!hasSidecar) {
         UIAction *noneAction = [UIAction actionWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_NO_SUBTITLES" fallback:@"No subtitles"]
                                                    image:nil identifier:nil handler:^(__unused UIAction *action) {}];
         noneAction.attributes = UIMenuElementAttributesDisabled;
@@ -4121,6 +4438,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
             NSURL *fileURL = [NSURL fileURLWithPath:row.path];
             [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
             [YMLibraryHelpers deleteThumbnailsForFile:fileURL];
+            YMDeleteSidecarCaptionsForVideoURL(fileURL);
             [YMLibraryHelpers setMetadataForURL:fileURL entry:nil];
             [strongSelf.allRows removeObject:row];
         }];
@@ -4247,6 +4565,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
 
     NSURL *oldURL = [NSURL fileURLWithPath:row.path];
     NSURL *newURL = [NSURL fileURLWithPath:newPath];
+    YMMoveSidecarCaptionsForVideoURL(oldURL, newURL);
     NSDictionary *metadata = [YMLibraryHelpers metadataForURL:oldURL];
     if (metadata.count > 0) [YMLibraryHelpers setMetadataForURL:newURL entry:metadata];
     [YMLibraryHelpers setMetadataForURL:oldURL entry:nil];
@@ -4317,6 +4636,7 @@ static UIView *YMFindView(UIView *root, Class cls) {
     NSURL *fileURL = [NSURL fileURLWithPath:row.path];
     [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
     [YMLibraryHelpers deleteThumbnailsForFile:fileURL];
+    YMDeleteSidecarCaptionsForVideoURL(fileURL);
     [YMLibraryHelpers setMetadataForURL:fileURL entry:nil];
     [self.allRows removeObject:row];
     [self.rows removeObjectAtIndex:indexPath.item];
