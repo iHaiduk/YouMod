@@ -1,11 +1,10 @@
 // Bookmarks.x — bookmarks with notes at video timestamps.
 //
 // Entry points: an overlay button ("bookmark.video", visible by default,
-// can be hidden/reordered in the overlay button settings) and two items in
-// the player's gear menu (same detection as DualCaptions.x). Tapping either
-// captures the current moment and offers an optional note. The list of all
-// bookmarks is presented via +[YMBookmarks presentListFromViewController:]
-// (the settings row that calls it lives in Settings.x).
+// can be hidden/reordered in the overlay button settings), two items in
+// the player's gear menu (same detection as DualCaptions.x), a bookmark
+// button in the Downloads tab header (YMLibrary.x), a settings row
+// (Settings.x), and the "Open" button on the saved confirmation.
 //
 // Storage: Application Support/YouMod/Bookmarks.json — an array of
 // dictionaries {id, videoID, title, channel, seconds, note, createdAt,
@@ -602,15 +601,41 @@ static void YMBMPresentNoteEditor(UIViewController *presenter, NSString *title, 
 
 @end
 
-#pragma mark - Public API
-
-// Declared for Settings.x integration; the parent adds this interface to
-// Headers.h (kept out of this file's scope on purpose).
 @interface YMBookmarks : NSObject
 + (void)presentListFromViewController:(UIViewController *)presenter;
 + (void)presentAddBookmarkForPlayer:(YTPlayerViewController *)player sourceView:(UIView *)sourceView;
 + (NSUInteger)count;
 @end
+
+#pragma mark - Saved confirmation
+
+// Short confirmation after saving, with a direct way into the list —
+// a toast alone left users wondering where the bookmark went.
+static void YMBMPresentSavedConfirmation(NSString *message) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIViewController *presenter = [YMHelpers topViewController:nil];
+        if (!presenter || [presenter isKindOfClass:UIAlertController.class]) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:message
+                                                                       message:YMBMLoc(@"BOOKMARK_SAVED_HINT",
+                                                                                       @"Find it anytime: profile, Bookmarks at the top, or the player gear menu.")
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:YMBMLoc(@"BOOKMARK_OPEN", @"Open")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            // Wait out this alert's dismissal, or topViewController is
+            // still the closing alert and presentation silently fails.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [YMBookmarks presentListFromViewController:nil];
+            });
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:LOC(@"DONE") style:UIAlertActionStyleCancel handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+#pragma mark - Public API
 
 @implementation YMBookmarks
 
@@ -662,10 +687,10 @@ static void YMBMPresentNoteEditor(UIViewController *presenter, NSString *title, 
         if (note.length) bookmark[@"note"] = note;
         NSInteger result = YMBMAddOrUpdate(bookmark);
         if (result == 0) {
-            YouModSendToast(YMBMLoc(@"BOOKMARK_ALREADY_SAVED", @"Already bookmarked at this moment"));
+            YMBMPresentSavedConfirmation(YMBMLoc(@"BOOKMARK_ALREADY_SAVED", @"Already bookmarked at this moment"));
         } else {
-            YouModSendSuccess([NSString stringWithFormat:@"%@ · %@",
-                               YMBMLoc(@"BOOKMARK_SAVED", @"Bookmark saved"), YMBMFormatTimecode(seconds)]);
+            YMBMPresentSavedConfirmation([NSString stringWithFormat:@"%@ · %@",
+                                          YMBMLoc(@"BOOKMARK_SAVED", @"Bookmark saved"), YMBMFormatTimecode(seconds)]);
             NSLog(@"[YouMod] bookmarks: saved %@ at %.0fs", videoID, seconds);
         }
     });
@@ -739,7 +764,11 @@ static void YMBMPresentNoteEditor(UIViewController *presenter, NSString *title, 
                 [YMBookmarks presentAddBookmarkForPlayer:player sourceView:fromView];
             });
         }]];
-    [actions addObject:[%c(YTActionSheetAction) actionWithTitle:YMBMLoc(@"BOOKMARKS", @"Bookmarks")
+    NSUInteger bookmarkCount = [YMBookmarks count];
+    NSString *bookmarksTitle = bookmarkCount > 0
+        ? [NSString stringWithFormat:@"%@ (%lu)", YMBMLoc(@"BOOKMARKS", @"Bookmarks"), (unsigned long)bookmarkCount]
+        : YMBMLoc(@"BOOKMARKS", @"Bookmarks");
+    [actions addObject:[%c(YTActionSheetAction) actionWithTitle:bookmarksTitle
         iconImage:[UIImage systemImageNamed:@"bookmark.fill"] style:0
         handler:^(__unused YTActionSheetAction *action) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -774,3 +803,170 @@ static void YMBMPresentNoteEditor(UIViewController *presenter, NSString *title, 
     };
     YMRegisterOverlayButton(bookmark);
 }
+
+#pragma mark - Profile / library entry point
+
+// The profile ("You") screen is a server-driven browse page (FElibrary)
+// with History, playlists and liked videos; users expect bookmarks there,
+// next to history. Native rows can't be injected into the server list
+// reliably, so a native-styled row is pinned at the top of that screen
+// and the scroll content is inset below it.
+@interface YTInnerTubeCollectionViewController (YMBookmarksBrowse)
+- (NSString *)browseID;
+@end
+
+static BOOL YMBMIsProfileBrowseID(NSString *browseID) {
+    if (browseID.length == 0) return NO;
+    if ([browseID isEqualToString:@"FElibrary"]) return YES;
+    Class requestClass = %c(YTIBrowseRequest);
+    if ([requestClass respondsToSelector:@selector(browseIDForLibraryTab)] &&
+        [browseID isEqualToString:[requestClass browseIDForLibraryTab]]) return YES;
+    if ([requestClass respondsToSelector:@selector(browseIDForAccountTab)] &&
+        [browseID isEqualToString:[requestClass browseIDForAccountTab]]) return YES;
+    return NO;
+}
+
+static UIScrollView *YMBMFindScrollView(UIView *view) {
+    if ([view isKindOfClass:UIScrollView.class] && view.bounds.size.height > 200) return (UIScrollView *)view;
+    for (UIView *sub in view.subviews) {
+        UIScrollView *found = YMBMFindScrollView(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+@interface YMBookmarksProfileRow : UIButton
+@property (nonatomic, weak) UIViewController *controller;
+@property (nonatomic, strong) UILabel *countLabel;
+- (void)ymRefreshCount;
+@end
+@implementation YMBookmarksProfileRow
+- (void)ymRefreshCount {
+    NSUInteger count = [YMBookmarks count];
+    self.countLabel.text = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : @"";
+    self.accessibilityLabel = count > 0
+        ? [NSString stringWithFormat:@"%@, %lu", YMBMLoc(@"BOOKMARKS", @"Bookmarks"), (unsigned long)count]
+        : YMBMLoc(@"BOOKMARKS", @"Bookmarks");
+}
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+@end
+
+static const void *kYMBMProfileRowKey = &kYMBMProfileRowKey;
+static const void *kYMBMProfileScrollKey = &kYMBMProfileScrollKey;
+static const void *kYMBMProfileBaseInsetKey = &kYMBMProfileBaseInsetKey;
+static const CGFloat kYMBMProfileRowHeight = 56;
+
+%hook YTInnerTubeCollectionViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    NSString *browseID = [self respondsToSelector:@selector(browseID)] ? [self browseID] : nil;
+    YMBookmarksProfileRow *row = objc_getAssociatedObject(self, kYMBMProfileRowKey);
+    if (!YMBMIsProfileBrowseID(browseID)) {
+        [row removeFromSuperview];
+        UIScrollView *appliedScroll = objc_getAssociatedObject(self, kYMBMProfileScrollKey);
+        NSNumber *baseInset = objc_getAssociatedObject(self, kYMBMProfileBaseInsetKey);
+        if (appliedScroll && baseInset) {
+            UIEdgeInsets inset = appliedScroll.contentInset;
+            inset.top = baseInset.doubleValue;
+            appliedScroll.contentInset = inset;
+            UIEdgeInsets indicator = appliedScroll.verticalScrollIndicatorInsets;
+            indicator.top = baseInset.doubleValue;
+            appliedScroll.verticalScrollIndicatorInsets = indicator;
+            objc_setAssociatedObject(self, kYMBMProfileScrollKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, kYMBMProfileBaseInsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+    if (!row) {
+        row = [YMBookmarksProfileRow buttonWithType:UIButtonTypeCustom];
+        row.controller = self;
+        row.backgroundColor = UIColor.systemBackgroundColor;
+        row.accessibilityLabel = YMBMLoc(@"BOOKMARKS", @"Bookmarks");
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:@"bookmark.fill"
+                    withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20
+                                                                                       weight:UIImageSymbolWeightSemibold]]];
+        icon.tintColor = UIColor.labelColor;
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        UILabel *title = [UILabel new];
+        title.text = YMBMLoc(@"BOOKMARKS", @"Bookmarks");
+        title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        title.textColor = UIColor.labelColor;
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        row.countLabel = [UILabel new];
+        row.countLabel.font = [UIFont systemFontOfSize:14];
+        row.countLabel.textColor = UIColor.secondaryLabelColor;
+        row.countLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.tintColor = UIColor.tertiaryLabelColor;
+        chevron.translatesAutoresizingMaskIntoConstraints = NO;
+        UIView *separator = [UIView new];
+        separator.backgroundColor = UIColor.separatorColor;
+        separator.translatesAutoresizingMaskIntoConstraints = NO;
+        [row addSubview:icon];
+        [row addSubview:title];
+        [row addSubview:row.countLabel];
+        [row addSubview:chevron];
+        [row addSubview:separator];
+        [NSLayoutConstraint activateConstraints:@[
+            [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
+            [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [icon.widthAnchor constraintEqualToConstant:24],
+            [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:16],
+            [title.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [row.countLabel.leadingAnchor constraintEqualToAnchor:title.trailingAnchor constant:8],
+            [row.countLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [chevron.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
+            [chevron.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [separator.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:56],
+            [separator.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [separator.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+            [separator.heightAnchor constraintEqualToConstant:0.5],
+        ]];
+        [row addTarget:self action:@selector(ymBookmarksProfileRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [[NSNotificationCenter defaultCenter] addObserver:row selector:@selector(ymRefreshCount)
+                                                     name:kYMBMChanged object:nil];
+        objc_setAssociatedObject(self, kYMBMProfileRowKey, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [row ymRefreshCount];
+    if (row.superview != self.view) {
+        [self.view addSubview:row];
+        [NSLayoutConstraint activateConstraints:@[
+            [row.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+            [row.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [row.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [row.heightAnchor constraintEqualToConstant:kYMBMProfileRowHeight],
+        ]];
+    }
+    [self.view bringSubviewToFront:row];
+    // Push the server content below the row. Tracked per scroll view so a
+    // recreated scroll view or a host inset reset re-applies, and leaving
+    // the profile restores the original inset (above).
+    UIScrollView *scroll = YMBMFindScrollView(self.view);
+    if (scroll) {
+        UIScrollView *appliedScroll = objc_getAssociatedObject(self, kYMBMProfileScrollKey);
+        NSNumber *baseInset = objc_getAssociatedObject(self, kYMBMProfileBaseInsetKey);
+        BOOL alreadyApplied = appliedScroll == scroll && baseInset &&
+            scroll.contentInset.top >= baseInset.doubleValue + kYMBMProfileRowHeight - 0.5;
+        if (!alreadyApplied) {
+            BOOL wasAtTop = scroll.contentOffset.y <= -scroll.adjustedContentInset.top + 1;
+            double base = scroll.contentInset.top;
+            UIEdgeInsets inset = scroll.contentInset;
+            inset.top = base + kYMBMProfileRowHeight;
+            scroll.contentInset = inset;
+            UIEdgeInsets indicator = scroll.verticalScrollIndicatorInsets;
+            indicator.top = inset.top;
+            scroll.verticalScrollIndicatorInsets = indicator;
+            if (wasAtTop)
+                scroll.contentOffset = CGPointMake(scroll.contentOffset.x, -scroll.adjustedContentInset.top);
+            objc_setAssociatedObject(self, kYMBMProfileScrollKey, scroll, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, kYMBMProfileBaseInsetKey, @(base), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+%new
+- (void)ymBookmarksProfileRowTapped:(UIButton *)sender {
+    [YMBookmarks presentListFromViewController:self];
+}
+%end

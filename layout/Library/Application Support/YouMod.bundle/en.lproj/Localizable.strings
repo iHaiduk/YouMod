@@ -1057,3 +1057,5 @@
 "BOOKMARK_EXPORT_JSON" = "Export as JSON";
 "BOOKMARK_LINK_COPIED" = "Link copied";
 "LIBRARY_PLAYER_DUAL_CAPTIONS" = "Dual captions";
+"BOOKMARK_OPEN" = "Open";
+"BOOKMARK_SAVED_HINT" = "Find it anytime: profile, Bookmarks at the top, or the player gear menu.";

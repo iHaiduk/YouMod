@@ -693,6 +693,7 @@ extern BOOL YouModLibrarySeekByInterval(CGFloat delta);
 @property (nonatomic, assign) BOOL isSearchBarExpanded;
 @property (nonatomic, strong) YTQTMButton *sortButton;
 @property (nonatomic, strong) YTQTMButton *queueButton;
+@property (nonatomic, strong) YTQTMButton *bookmarksButton;
 @property (nonatomic, strong) YTQTMButton *settingsButton;
 @property (nonatomic, strong) YTQTMButton *selectButton;
 @property (nonatomic, strong) YTQTMButton *moreMenuButton;

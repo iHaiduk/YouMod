@@ -2477,7 +2477,20 @@ static NSString * const kYouModOnboardingShownKey = @"YouModOnboardingShownV1";
         } @catch (id ex) {}
     }
 
-    _headerButtonStack = [[UIStackView alloc] initWithArrangedSubviews:@[_queueButton, _sortButton, _selectButton, _moreMenuButton, _selectionExitButton, _settingsButton]];
+    _bookmarksButton = [%c(YTQTMButton) iconButton];
+    [_bookmarksButton setImage:[YMHelpers symbolImageInCanvas:@"bookmark.fill" canvasSize:24 pointSize:17 weight:UIImageSymbolWeightSemibold] forState:UIControlStateNormal];
+    _bookmarksButton.tintColor = [UIColor labelColor];
+    _bookmarksButton.accessibilityLabel = [YMLibraryHelpers localizedText:@"BOOKMARKS" fallback:@"Bookmarks"];
+    _bookmarksButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_bookmarksButton addTarget:self action:@selector(openBookmarksTapped) forControlEvents:UIControlEventTouchUpInside];
+    if (!YMHostBundleSupportsLiquidGlass()) [_bookmarksButton enableNewTouchFeedback];
+    else {
+        @try {
+            _bookmarksButton.disableTouchResponse = YES;
+        } @catch (id ex) {}
+    }
+
+    _headerButtonStack = [[UIStackView alloc] initWithArrangedSubviews:@[_bookmarksButton, _queueButton, _sortButton, _selectButton, _moreMenuButton, _selectionExitButton, _settingsButton]];
     _headerButtonStack.axis = UILayoutConstraintAxisHorizontal;
     _headerButtonStack.spacing = 6;
     _headerButtonStack.alignment = UIStackViewAlignmentCenter;
@@ -2700,6 +2713,8 @@ static NSString * const kYouModOnboardingShownKey = @"YouModOnboardingShownV1";
         [_headerButtonStack.centerYAnchor constraintEqualToAnchor:headerContentGuide.topAnchor constant:26],
         [_headerButtonStack.heightAnchor constraintEqualToConstant:40],
 
+        [_bookmarksButton.widthAnchor constraintEqualToConstant:40],
+        [_bookmarksButton.heightAnchor constraintEqualToConstant:40],
         [_queueButton.widthAnchor constraintEqualToConstant:40],
         [_queueButton.heightAnchor constraintEqualToConstant:40],
         [_sortButton.widthAnchor constraintEqualToConstant:40],
@@ -3093,6 +3108,7 @@ static NSString * const kYouModOnboardingShownKey = @"YouModOnboardingShownV1";
 
 - (void)updateHeaderVisibility {
     self.sortButton.hidden = self.isSelectionMode;
+    self.bookmarksButton.hidden = self.isSelectionMode;
     self.settingsButton.hidden = self.isSelectionMode;
     self.selectionExitButton.hidden = !self.isSelectionMode;
     self.moreMenuButton.hidden = !self.isSelectionMode;
@@ -3518,6 +3534,10 @@ static UIView *YMFindView(UIView *root, Class cls) {
 
 - (void)openQueueTapped {
     YMDownloadQueuePresent(self);
+}
+
+- (void)openBookmarksTapped {
+    [NSClassFromString(@"YMBookmarks") performSelector:@selector(presentListFromViewController:) withObject:self];
 }
 
 - (void)openSettingsTapped {

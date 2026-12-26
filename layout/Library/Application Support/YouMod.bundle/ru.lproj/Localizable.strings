@@ -1055,3 +1055,5 @@
 "BOOKMARK_EXPORT_JSON" = "Экспорт в JSON";
 "BOOKMARK_LINK_COPIED" = "Ссылка скопирована";
 "LIBRARY_PLAYER_DUAL_CAPTIONS" = "Двойные субтитры";
+"BOOKMARK_OPEN" = "Открыть";
+"BOOKMARK_SAVED_HINT" = "Найти можно в любой момент: профиль, «Закладки» сверху, или меню шестерёнки плеера.";
