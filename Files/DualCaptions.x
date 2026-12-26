@@ -33,7 +33,8 @@
 @property (nonatomic, copy) NSString *ymLayoutSignature;
 @property (nonatomic, assign) BOOL ymDragging;
 @property (nonatomic, copy) NSString *ymHighlightKey;
-@property (nonatomic, assign) CGPoint ymGrabOffset;
+@property (nonatomic, assign) CGPoint ymDragStartTouch;
+@property (nonatomic, assign) CGPoint ymDragStartCenter;
 @property (nonatomic, assign) BOOL ymMoved;
 @end
 @implementation YMDualCaptionLabel
@@ -48,26 +49,42 @@
         if (!playerView) return;
         self.ymDragging = YES;
         self.ymMoved = NO;
-        CGPoint touch = [hold locationInView:playerView];
-        self.ymGrabOffset = CGPointMake(self.center.x - touch.x, self.center.y - touch.y);
+        self.ymDragStartTouch = [hold locationInView:playerView];
+        self.ymDragStartCenter = self.center;
         // Free the row from its preset/manual constraints while dragging;
         // the tick rebuilds them from the saved fractions on release.
+        // translatesAutoresizingMaskIntoConstraints must go back to YES
+        // for the drag: with it NO and no constraints, the next layout
+        // pass (the caption tick runs constantly) lays the label out at
+        // origin 0,0 — the row visibly jumps to the top-left corner on
+        // the first movement.
+        CGRect frame = self.frame;
         [NSLayoutConstraint deactivateConstraints:self.ymConstraints ?: @[]];
         self.ymConstraints = nil;
         self.ymLayoutSignature = nil;
+        self.translatesAutoresizingMaskIntoConstraints = YES;
+        self.frame = frame;
         self.transform = CGAffineTransformMakeScale(1.06, 1.06);
         [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     } else if (hold.state == UIGestureRecognizerStateChanged) {
         if (!playerView || !self.ymDragging) return;
         self.ymMoved = YES;
         CGPoint touch = [hold locationInView:playerView];
-        CGPoint center = CGPointMake(touch.x + self.ymGrabOffset.x, touch.y + self.ymGrabOffset.y);
+        CGPoint center = CGPointMake(
+            self.ymDragStartCenter.x + touch.x - self.ymDragStartTouch.x,
+            self.ymDragStartCenter.y + touch.y - self.ymDragStartTouch.y);
         UIEdgeInsets safe = playerView.safeAreaInsets;
         CGFloat halfW = self.bounds.size.width / 2, halfH = self.bounds.size.height / 2;
-        center.x = MIN(MAX(center.x, safe.left + halfW + 4),
-                       playerView.bounds.size.width - safe.right - halfW - 4);
-        center.y = MIN(MAX(center.y, safe.top + halfH + 4),
-                       playerView.bounds.size.height - safe.bottom - halfH - 4);
+        CGFloat minX = safe.left + halfW + 4;
+        CGFloat maxX = playerView.bounds.size.width - safe.right - halfW - 4;
+        CGFloat minY = safe.top + halfH + 4;
+        CGFloat maxY = playerView.bounds.size.height - safe.bottom - halfH - 4;
+        // A row wider/taller than the safe area centers instead of
+        // clamping past the opposite edge.
+        center.x = maxX < minX ? playerView.bounds.size.width / 2
+                               : MIN(MAX(center.x, minX), maxX);
+        center.y = maxY < minY ? playerView.bounds.size.height / 2
+                               : MIN(MAX(center.y, minY), maxY);
         self.center = center;
     } else if (hold.state == UIGestureRecognizerStateEnded ||
                hold.state == UIGestureRecognizerStateCancelled) {
@@ -75,13 +92,21 @@
         // and a stuck ymDragging would freeze the row forever.
         self.transform = CGAffineTransformIdentity;
         BOOL wasDragging = self.ymDragging;
+        BOOL moved = self.ymMoved;
+        CGPoint center = self.center;
         self.ymDragging = NO;   // tick rebuilds constraints now
-        if (!wasDragging || !self.ymMoved || !playerView) return;
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        CGFloat fx = self.center.x / MAX(playerView.bounds.size.width, 1);
-        CGFloat fy = self.center.y / MAX(playerView.bounds.size.height, 1);
-        [defaults setFloat:MIN(MAX(fx, 0), 1) forKey:self.ymManualXKey];
-        [defaults setFloat:MIN(MAX(fy, 0), 1) forKey:self.ymManualYKey];
+        // translatesAutoresizingMaskIntoConstraints stays YES until
+        // YMDualEnsureRow rebuilds the constraints: flipping it back
+        // here would leave the row with no constraints at all until
+        // the next tick (which never comes while paused), and a
+        // layout pass in between would snap it to origin 0,0 again.
+        if (wasDragging && moved && hold.state == UIGestureRecognizerStateEnded && playerView) {
+            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+            CGFloat fx = center.x / MAX(playerView.bounds.size.width, 1);
+            CGFloat fy = center.y / MAX(playerView.bounds.size.height, 1);
+            [defaults setFloat:MIN(MAX(fx, 0), 1) forKey:self.ymManualXKey];
+            [defaults setFloat:MIN(MAX(fy, 0), 1) forKey:self.ymManualYKey];
+        }
     }
 }
 - (void)drawTextInRect:(CGRect)rect {
@@ -449,6 +474,7 @@ static YMDualCaptionLabel *YMDualMakeLabel(NSString *xKey, NSString *yKey) {
 // A dragged position per row wins over its preset.
 static void YMDualEnsureRow(YMDualCaptionLabel *label, BOOL original, UIView *playerView) {
     if (!label || !playerView) return;
+    if (label.ymDragging) return;   // frame-based until release; tick must not relayout it
     if (label.superview != playerView) {
         [label removeFromSuperview];
         [playerView addSubview:label];
@@ -461,9 +487,11 @@ static void YMDualEnsureRow(YMDualCaptionLabel *label, BOOL original, UIView *pl
     NSString *signature = [NSString stringWithFormat:@"%ld|%d|%.3f|%.3f|%.0fx%.0f",
         (long)position, manual, manualX, manualY,
         playerView.bounds.size.width, playerView.bounds.size.height];
-    if (!label.ymDragging &&
-        (!label.ymConstraints || ![signature isEqualToString:label.ymLayoutSignature])) {
+    if (!label.ymConstraints || ![signature isEqualToString:label.ymLayoutSignature]) {
         label.ymLayoutSignature = signature;
+        // Back from frame-based drag layout: drop the autoresizing
+        // constraints right before activating ours, never earlier.
+        label.translatesAutoresizingMaskIntoConstraints = NO;
         [NSLayoutConstraint deactivateConstraints:label.ymConstraints ?: @[]];
         NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithObjects:
             [label.widthAnchor constraintLessThanOrEqualToAnchor:playerView.widthAnchor multiplier:0.92],
