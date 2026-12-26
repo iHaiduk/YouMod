@@ -1015,14 +1015,21 @@ static void YMDualTick(YTPlayerViewController *player) {
 - (void)setActiveCaptionTrack:(MLInnerTubeCaptionTrack *)track source:(NSInteger)source {
     %orig;
     if (YMDualOwnTrackChange || !IS_ENABLED(DualCaptions)) return;
+    YTPlayerViewController *player = YouModCurrentPlayerViewController;
     if (track == nil) {
+        // CC off hides both rows but keeps cues/languages/positions, so
+        // CC on restores them instantly without re-picking a language.
         YMDualSuspended = YES;
-        YMDualReset();
+        YMDualHide();
+        if (player) YMDualSetNativeHidden(player, NO);
     } else {
         YMDualSuspended = NO;
         YMDualOriginalOff = NO;
-        YTPlayerViewController *player = YouModCurrentPlayerViewController;
-        if (player) YMDualFetch(player);
+        YMDualLastTick = 0;   // redraw on this very tick, even on pause
+        if (player) {
+            YMDualFetch(player);
+            YMDualTick(player);
+        }
     }
 }
 %end
