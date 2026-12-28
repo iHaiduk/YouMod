@@ -1,0 +1,537 @@
+#import "Headers.h"
+#import <MediaPlayer/MediaPlayer.h>
+#import <dlfcn.h>
+#import <objc/message.h>
+
+// Original-format playback via MobileVLCKit (libVLC, LGPL-2.1+,
+// download.videolan.org, staged into YouMod.bundle by tools/stage-vlckit.sh
+// and dlopen'ed here, like FFmpegKit). This is what plays downloaded
+// MKV/WebM with AV1/VP9 + Opus inside the app without conversion.
+// GMPlayer cannot decode AV1/VP9/Opus; KSPlayer has no free iOS-device
+// binary. VLCMediaPlayer is used through dynamic ObjC messaging so the
+// tweak still loads when the framework is absent (conversion fallback).
+
+extern NSArray<NSDictionary *> *YMSidecarCaptionTracksForVideoURL(NSURL *videoURL);
+extern NSString *YMDualTargetLanguageCode(void);
+extern NSString *YMDualBaseLanguageCode(NSString *code);
+extern NSArray *YMDualCuesFromVTTData(NSData *data);
+extern UILabel *YMDualMakeCaptionLabel(BOOL original);
+extern void YMDualLayoutCaptionLabel(UILabel *label, BOOL original, UIView *host);
+extern void YMDualApplyCaptionStyleToLabels(NSArray<UILabel *> *labels);
+extern void YMDualShowCaptionRow(UILabel *label, NSArray *cues, NSTimeInterval time);
+extern void YMDualHideCaptionRow(UILabel *label);
+
+static Class gVLCMediaPlayerClass = nil;
+static Class gVLCMediaClass = nil;
+static BOOL gVLCLoadTried = NO;
+
+BOOL YMVLCIsAvailable(void) {
+    if (!gVLCLoadTried) {
+        gVLCLoadTried = YES;
+        NSString *root = [YMHelpers bundle].bundlePath;
+        NSString *path = [root stringByAppendingPathComponent:@"MobileVLCKit.framework/MobileVLCKit"];
+        if (root && dlopen(path.UTF8String, RTLD_NOW | RTLD_GLOBAL)) {
+            gVLCMediaPlayerClass = NSClassFromString(@"VLCMediaPlayer");
+            gVLCMediaClass = NSClassFromString(@"VLCMedia");
+        }
+    }
+    if (!gVLCMediaPlayerClass) NSLog(@"[YouMod] MobileVLCKit unavailable: %s", dlerror() ?: "not in bundle");
+    return gVLCMediaPlayerClass != nil && gVLCMediaClass != nil;
+}
+
+// VLCMediaPlayerState values (VLCMediaPlayer.h).
+enum {
+    YMVLCStateStopped = 0, YMVLCStateOpening, YMVLCStateBuffering,
+    YMVLCStateEnded, YMVLCStateError, YMVLCStatePlaying, YMVLCStatePaused
+};
+
+@interface YMVLCPlayerViewController : UIViewController <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) NSArray<YMLibraryRow *> *queue;
+@property (nonatomic, assign) NSInteger index;
+@property (nonatomic, copy) void (^failureHandler)(YMLibraryRow *row);
+@property (nonatomic, strong) id player; // VLCMediaPlayer
+@property (nonatomic, strong) UIView *videoView;
+@property (nonatomic, strong) UIView *controlsView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *timeLabel;
+@property (nonatomic, strong) UISlider *seekSlider;
+@property (nonatomic, strong) UIButton *playButton;
+@property (nonatomic, strong) UIButton *speedButton;
+@property (nonatomic, strong) UILabel *originalCaptionLabel;
+@property (nonatomic, strong) UILabel *translationCaptionLabel;
+@property (nonatomic, strong) NSArray *originalCues;
+@property (nonatomic, strong) NSArray *translationCues;
+@property (nonatomic, strong) NSTimer *tickTimer;
+@property (nonatomic, strong) NSTimer *hideTimer;
+@property (nonatomic, assign) float rate;
+@property (nonatomic, assign) BOOL scrubbing;
+@property (nonatomic, assign) BOOL resumeApplied;
+@property (nonatomic, assign) NSTimeInterval lastSavedPosition;
+@property (nonatomic, strong) NSMutableArray *remoteTargets;
+@property (nonatomic, strong) NSDate *loadStartedAt;
+@property (nonatomic, assign) BOOL hasPlayed;
+@property (nonatomic, assign) BOOL tornDown;
+@end
+
+static __weak YMVLCPlayerViewController *gYMVLCActivePlayer = nil;
+BOOL YMVLCPlayerRemoteActive(void) { return gYMVLCActivePlayer != nil; }
+BOOL YMVLCSeekByInterval(CGFloat delta) {
+    YMVLCPlayerViewController *vc = gYMVLCActivePlayer;
+    if (!vc) return NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ [vc seekTo:[vc currentTime] + delta]; });
+    return YES;
+}
+
+@implementation YMVLCPlayerViewController
+
+- (YMLibraryRow *)currentRow {
+    return (self.index >= 0 && self.index < (NSInteger)self.queue.count) ? self.queue[self.index] : nil;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    self.rate = 1.0;
+    self.videoView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.videoView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.videoView.backgroundColor = UIColor.blackColor;
+    [self.view addSubview:self.videoView];
+
+    self.originalCaptionLabel = YMDualMakeCaptionLabel(YES);
+    self.translationCaptionLabel = YMDualMakeCaptionLabel(NO);
+    [self.view addSubview:self.originalCaptionLabel];
+    [self.view addSubview:self.translationCaptionLabel];
+    YMDualApplyCaptionStyleToLabels(@[self.originalCaptionLabel, self.translationCaptionLabel]);
+
+    [self buildControls];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleControls)];
+    tap.delegate = self;
+    tap.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:tap];
+    self.originalCaptionLabel.userInteractionEnabled = NO;
+    self.translationCaptionLabel.userInteractionEnabled = NO;
+    gYMVLCActivePlayer = self;
+    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+                                            mode:AVAudioSessionModeMoviePlayback error:nil];
+    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+
+    self.player = [[gVLCMediaPlayerClass alloc] init];
+    [self.player setValue:self.videoView forKey:@"drawable"];
+    [self.player setValue:self forKey:@"delegate"];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(stateChanged:)
+        name:@"VLCMediaPlayerStateChanged" object:self.player];
+    [self installRemoteCommands];
+    [self loadCurrentRow];
+    self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self
+        selector:@selector(tick) userInfo:nil repeats:YES];
+    [self pokeControls];
+}
+
+- (void)buildControls {
+    self.controlsView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.controlsView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.controlsView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.25];
+    [self.view addSubview:self.controlsView];
+
+    UIButton *close = [self controlButton:@"xmark" action:@selector(closeTapped)];
+    close.frame = CGRectMake(16, 48, 44, 44);
+    [self.controlsView addSubview:close];
+
+    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 84, 44)];
+    self.titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    self.titleLabel.textColor = UIColor.whiteColor;
+    self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    self.titleLabel.numberOfLines = 2;
+    [self.controlsView addSubview:self.titleLabel];
+
+    CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    UIButton *prev = [self controlButton:@"backward.end.fill" action:@selector(previousTapped)];
+    prev.frame = CGRectMake(w / 2 - 110, h / 2 - 28, 56, 56);
+    prev.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    [self.controlsView addSubview:prev];
+    self.playButton = [self controlButton:@"pause.fill" action:@selector(playPauseTapped)];
+    self.playButton.frame = CGRectMake(w / 2 - 28, h / 2 - 28, 56, 56);
+    self.playButton.autoresizingMask = prev.autoresizingMask;
+    [self.controlsView addSubview:self.playButton];
+    UIButton *next = [self controlButton:@"forward.end.fill" action:@selector(nextTapped)];
+    next.frame = CGRectMake(w / 2 + 54, h / 2 - 28, 56, 56);
+    next.autoresizingMask = prev.autoresizingMask;
+    [self.controlsView addSubview:next];
+
+    self.seekSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, h - 84, w - 32, 32)];
+    self.seekSlider.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    [self.seekSlider addTarget:self action:@selector(scrubBegan) forControlEvents:UIControlEventTouchDown];
+    [self.seekSlider addTarget:self action:@selector(scrubEnded) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [self.controlsView addSubview:self.seekSlider];
+
+    self.timeLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, h - 48, w - 140, 28)];
+    self.timeLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    self.timeLabel.textColor = UIColor.whiteColor;
+    self.timeLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    [self.controlsView addSubview:self.timeLabel];
+
+    self.speedButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.speedButton.frame = CGRectMake(w - 108, h - 52, 92, 36);
+    self.speedButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
+    [self.speedButton setTitle:@"1×" forState:UIControlStateNormal];
+    [self.speedButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.speedButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [self.speedButton addTarget:self action:@selector(speedTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.controlsView addSubview:self.speedButton];
+}
+
+- (UIButton *)controlButton:(NSString *)symbol action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
+    button.tintColor = UIColor.whiteColor;
+    button.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.45];
+    button.layer.cornerRadius = 22;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    YMDualLayoutCaptionLabel(self.originalCaptionLabel, YES, self.view);
+    YMDualLayoutCaptionLabel(self.translationCaptionLabel, NO, self.view);
+}
+
+#pragma mark - Playback
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    return ![touch.view isKindOfClass:[UIControl class]];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.isMovingFromParentViewController) [self teardown];
+}
+
+- (void)loadCurrentRow {
+    YMLibraryRow *row = self.currentRow;
+    if (!row) { [self closeTapped]; return; }
+    self.titleLabel.text = row.title;
+    self.resumeApplied = NO;
+    self.hasPlayed = NO;
+    self.loadStartedAt = [NSDate date];
+    self.lastSavedPosition = 0;
+    [self loadSidecarCaptionsForRow:row];
+    NSURL *url = [NSURL fileURLWithPath:row.path];
+    id media = ((id (*)(id, SEL, id))objc_msgSend)(gVLCMediaClass, @selector(mediaWithURL:), url);
+    [self.player setValue:media forKey:@"media"];
+    ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(play));
+    [self applyRate];
+    [self updateNowPlaying];
+    [self pokeControls];
+}
+
+- (void)applyRate {
+    ((void (*)(id, SEL, float))objc_msgSend)(self.player, @selector(setRate:), self.rate);
+    [self.speedButton setTitle:[NSString stringWithFormat:@"%g×", self.rate] forState:UIControlStateNormal];
+}
+
+- (NSTimeInterval)currentTime {
+    id time = [self.player valueForKey:@"time"];
+    return time ? [[time valueForKey:@"intValue"] doubleValue] / 1000.0 : 0;
+}
+
+- (NSTimeInterval)duration {
+    id media = [self.player valueForKey:@"media"];
+    id length = [media valueForKey:@"length"];
+    return length ? [[length valueForKey:@"intValue"] doubleValue] / 1000.0 : 0;
+}
+
+- (BOOL)isPlaying {
+    return [[self.player valueForKey:@"playing"] boolValue];
+}
+
+- (void)stateChanged:(NSNotification *)note {
+    NSInteger state = [[self.player valueForKey:@"state"] integerValue];
+    if (state == YMVLCStateEnded) {
+        [self savePosition];
+        if (self.index + 1 < (NSInteger)self.queue.count) {
+            self.index++;
+            [self loadCurrentRow];
+        } else {
+            [self closeTapped];
+        }
+    } else if (state == YMVLCStateError) {
+        YMLibraryRow *row = self.currentRow;
+        void (^handler)(YMLibraryRow *) = self.failureHandler;
+        [self teardown];
+        [self dismissViewControllerAnimated:YES completion:^{ if (handler) handler(row); }];
+    } else if (state == YMVLCStatePlaying) {
+        self.hasPlayed = YES;
+        [self disableMuxedSubtitles];
+        [self applyRate];
+    }
+}
+
+- (void)tick {
+    if (!self.hasPlayed && self.loadStartedAt &&
+        [[NSDate date] timeIntervalSinceDate:self.loadStartedAt] > 20) {
+        // Hung in Opening/Buffering: fall back to conversion, no black screen.
+        YMLibraryRow *row = self.currentRow;
+        void (^handler)(YMLibraryRow *) = self.failureHandler;
+        [self teardown];
+        [self dismissViewControllerAnimated:YES completion:^{ if (handler) handler(row); }];
+        return;
+    }
+    if (self.hasPlayed && !self.resumeApplied && [self duration] > 0) {
+        self.resumeApplied = YES;
+        double resume = [YMLibraryHelpers resumePositionForURL:[NSURL fileURLWithPath:self.currentRow.path]];
+        if (resume > 0) [self seekTo:resume];
+    }
+    NSTimeInterval time = [self currentTime];
+    NSTimeInterval duration = [self duration];
+    if (!self.scrubbing && duration > 0) self.seekSlider.value = (float)(time / duration);
+    self.timeLabel.text = [NSString stringWithFormat:@"%@ / %@",
+        [self formatTime:time], [self formatTime:duration]];
+    [self.playButton setImage:[UIImage systemImageNamed:[self isPlaying] ? @"pause.fill" : @"play.fill"]
+                     forState:UIControlStateNormal];
+    YMDualShowCaptionRow(self.originalCaptionLabel, self.originalCues, time);
+    YMDualShowCaptionRow(self.translationCaptionLabel, self.translationCues, time);
+    if ([self isPlaying] && time - self.lastSavedPosition >= 5) {
+        self.lastSavedPosition = time;
+        [self savePosition];
+        [self updateNowPlaying];
+    }
+}
+
+- (NSString *)formatTime:(NSTimeInterval)seconds {
+    NSInteger total = (NSInteger)MAX(0, seconds);
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)(total / 60), (long)(total % 60)];
+}
+
+- (void)savePosition {
+    YMLibraryRow *row = self.currentRow;
+    if (!row) return;
+    [YMLibraryHelpers savePlaybackPosition:[self currentTime] duration:[self duration]
+                                    forURL:[NSURL fileURLWithPath:row.path]];
+}
+
+- (void)seekTo:(NSTimeInterval)seconds {
+    NSTimeInterval duration = [self duration];
+    if (duration <= 0) return;
+    float position = (float)MIN(1.0, MAX(0.0, seconds / duration));
+    ((void (*)(id, SEL, float))objc_msgSend)(self.player, @selector(setPosition:), position);
+}
+
+#pragma mark - Controls
+
+- (void)pokeControls {
+    self.controlsView.hidden = NO;
+    self.controlsView.alpha = 1;
+    [self.hideTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.hideTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(__unused NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || ![strongSelf isPlaying]) return;
+        [UIView animateWithDuration:0.35 animations:^{ strongSelf.controlsView.alpha = 0; }
+                         completion:^(__unused BOOL finished) { strongSelf.controlsView.hidden = YES; }];
+    }];
+}
+
+- (void)toggleControls {
+    if (self.controlsView.hidden || self.controlsView.alpha < 0.5) [self pokeControls];
+    else if ([self isPlaying]) {
+        [self.hideTimer invalidate];
+        self.controlsView.hidden = YES;
+    }
+}
+
+- (void)playPauseTapped {
+    if ([self isPlaying]) {
+        ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(pause));
+        [self savePosition];
+        [self pokeControls];
+    } else {
+        ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(play));
+        [self applyRate];
+        [self pokeControls];
+    }
+    [self updateNowPlaying];
+}
+
+- (void)previousTapped {
+    if ([self currentTime] > 3 || self.index == 0) [self seekTo:0];
+    else { [self savePosition]; self.index--; [self loadCurrentRow]; }
+}
+
+- (void)nextTapped {
+    if (self.index + 1 < (NSInteger)self.queue.count) {
+        [self savePosition];
+        self.index++;
+        [self loadCurrentRow];
+    }
+}
+
+- (void)speedTapped {
+    NSArray<NSNumber *> *rates = @[@0.5, @0.75, @1.0, @1.25, @1.5, @1.75, @2.0];
+    NSUInteger i = [rates indexOfObject:@(self.rate)];
+    self.rate = rates[(i == NSNotFound ? 2 : i + 1) % rates.count].floatValue;
+    [self applyRate];
+    [self pokeControls];
+}
+
+- (void)scrubBegan { self.scrubbing = YES; [self.hideTimer invalidate]; }
+- (void)scrubEnded {
+    self.scrubbing = NO;
+    [self seekTo:self.seekSlider.value * [self duration]];
+    [self pokeControls];
+}
+
+- (void)closeTapped {
+    [self savePosition];
+    [self teardown];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)teardown {
+    if (self.tornDown) return;
+    self.tornDown = YES;
+    if (gYMVLCActivePlayer == self) gYMVLCActivePlayer = nil;
+    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
+    for (NSArray *entry in self.remoteTargets)
+        [entry[0] removeTarget:entry[1]];
+    self.remoteTargets = nil;
+    [self.tickTimer invalidate];
+    [self.hideTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(stop));
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+}
+
+#pragma mark - Sidecar dual captions
+
+- (void)loadSidecarCaptionsForRow:(YMLibraryRow *)row {
+    self.originalCues = nil;
+    self.translationCues = nil;
+    YMDualHideCaptionRow(self.originalCaptionLabel);
+    YMDualHideCaptionRow(self.translationCaptionLabel);
+    if (row.isAudio) return;
+    NSArray<NSDictionary *> *tracks =
+        YMSidecarCaptionTracksForVideoURL([NSURL fileURLWithPath:row.path]);
+    if (tracks.count == 0) return;
+    // Sidecars exist: VLC must not also render the muxed track under our
+    // rows. Re-applied on Playing (libVLC resets SPU on new media).
+    [self disableMuxedSubtitles];
+    NSString *target = YMDualTargetLanguageCode();
+    NSDictionary *translation = nil, *original = nil;
+    if (target)
+        for (NSDictionary *track in tracks)
+            if ([YMDualBaseLanguageCode(track[@"lang"]) isEqualToString:YMDualBaseLanguageCode(target)])
+                { translation = track; break; }
+    if (!translation)
+        for (NSDictionary *track in tracks)
+            if ([track[@"role"] isEqualToString:@"translation"]) { translation = track; break; }
+    for (NSDictionary *track in tracks)
+        if (track != translation && [track[@"role"] isEqualToString:@"original"])
+            { original = track; break; }
+    if (!original)
+        for (NSDictionary *track in tracks)
+            if (track != translation) { original = track; break; }
+    if (original && translation &&
+        [YMDualBaseLanguageCode(original[@"lang"]) isEqualToString:YMDualBaseLanguageCode(translation[@"lang"])])
+        translation = nil;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *originalCues = original
+            ? YMDualCuesFromVTTData([NSData dataWithContentsOfFile:original[@"path"]]) : nil;
+        NSArray *translationCues = translation
+            ? YMDualCuesFromVTTData([NSData dataWithContentsOfFile:translation[@"path"]]) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.currentRow != row) return;
+            strongSelf.originalCues = originalCues;
+            strongSelf.translationCues = translationCues;
+        });
+    });
+}
+
+- (void)disableMuxedSubtitles {
+    if (self.originalCues || self.translationCues)
+        ((void (*)(id, SEL, int))objc_msgSend)(self.player, @selector(setCurrentVideoSubTitleIndex:), -1);
+}
+
+#pragma mark - Lock screen
+
+- (void)updateNowPlaying {
+    YMLibraryRow *row = self.currentRow;
+    if (!row) return;
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[MPMediaItemPropertyTitle] = row.title ?: @"";
+    info[MPMediaItemPropertyPlaybackDuration] = @([self duration]);
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @([self currentTime]);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = [self isPlaying] ? @(self.rate) : @0;
+    info[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeVideo);
+    if (row.thumbnail) {
+        UIImage *image = row.thumbnail;
+        info[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
+            initWithBoundsSize:image.size requestHandler:^UIImage *(__unused CGSize size) { return image; }];
+    }
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+}
+
+- (void)addRemoteTarget:(MPRemoteCommand *)command
+                handler:(MPRemoteCommandHandlerStatus (^)(MPRemoteCommandEvent *))handler {
+    command.enabled = YES;
+    id target = [command addTargetWithHandler:handler];
+    if (!self.remoteTargets) self.remoteTargets = [NSMutableArray array];
+    if (target) [self.remoteTargets addObject:@[command, target]];
+}
+
+- (void)installRemoteCommands {
+    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
+    __weak typeof(self) weakSelf = self;
+    [self addRemoteTarget:center.playCommand handler:^MPRemoteCommandHandlerStatus(__unused MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return MPRemoteCommandHandlerStatusNoSuchContent;
+        if (![strongSelf isPlaying]) [strongSelf playPauseTapped];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [self addRemoteTarget:center.pauseCommand handler:^MPRemoteCommandHandlerStatus(__unused MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return MPRemoteCommandHandlerStatusNoSuchContent;
+        if ([strongSelf isPlaying]) [strongSelf playPauseTapped];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [self addRemoteTarget:center.togglePlayPauseCommand handler:^MPRemoteCommandHandlerStatus(__unused MPRemoteCommandEvent *event) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return MPRemoteCommandHandlerStatusNoSuchContent;
+        [strongSelf playPauseTapped];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [self addRemoteTarget:center.nextTrackCommand handler:^MPRemoteCommandHandlerStatus(__unused MPRemoteCommandEvent *event) {
+        if (!weakSelf) return MPRemoteCommandHandlerStatusNoSuchContent;
+        [weakSelf nextTapped];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [self addRemoteTarget:center.previousTrackCommand handler:^MPRemoteCommandHandlerStatus(__unused MPRemoteCommandEvent *event) {
+        if (!weakSelf) return MPRemoteCommandHandlerStatusNoSuchContent;
+        [weakSelf previousTapped];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [self addRemoteTarget:center.changePlaybackPositionCommand handler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        if (!weakSelf) return MPRemoteCommandHandlerStatusNoSuchContent;
+        [weakSelf seekTo:((MPChangePlaybackPositionCommandEvent *)event).positionTime];
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+}
+
+@end
+
+BOOL YMVLCPlayQueue(NSArray<YMLibraryRow *> *queue, NSInteger index,
+                    UIViewController *presenter,
+                    void (^failureHandler)(YMLibraryRow *row)) {
+    if (!YMVLCIsAvailable() || queue.count == 0 || !presenter) return NO;
+    YouModPauseAllPlayers();
+    YMVLCPlayerViewController *vc = [[YMVLCPlayerViewController alloc] init];
+    vc.queue = queue;
+    vc.index = index;
+    vc.failureHandler = failureHandler;
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [presenter presentViewController:vc animated:YES completion:nil];
+    return YES;
+}

@@ -15,3 +15,4 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 
 after-stage::
 	@tools/stage-ffmpeg.sh "$(THEOS_STAGING_DIR)"
+	@tools/stage-vlckit.sh "$(THEOS_STAGING_DIR)"

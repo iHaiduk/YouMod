@@ -18,6 +18,13 @@ extern void YMDualLayoutCaptionLabel(UILabel *label, BOOL original, UIView *host
 extern void YMDualApplyCaptionStyleToLabels(NSArray<UILabel *> *labels);
 extern void YMDualShowCaptionRow(UILabel *label, NSArray *cues, NSTimeInterval time);
 extern void YMDualHideCaptionRow(UILabel *label);
+// Original-format playback (MKV/WebM AV1/VP9+Opus) via MobileVLCKit.
+extern BOOL YMVLCIsAvailable(void);
+extern BOOL YMVLCPlayerRemoteActive(void);
+extern BOOL YMVLCSeekByInterval(CGFloat delta);
+extern BOOL YMVLCPlayQueue(NSArray<YMLibraryRow *> *queue, NSInteger index,
+                           UIViewController *presenter,
+                           void (^failureHandler)(YMLibraryRow *row));
 
 // Library helpers: data store, text/format, thumbnails and media info.
 @implementation YMLibraryHelpers
@@ -25,7 +32,7 @@ extern void YMDualHideCaptionRow(UILabel *label);
 + (NSSet<NSString *> *)mediaExtensions {
     static NSSet<NSString *> *exts;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ exts = [NSSet setWithObjects:@"mp4", @"mkv", @"m4a", @"mka", nil]; });
+    dispatch_once(&once, ^{ exts = [NSSet setWithObjects:@"mp4", @"mkv", @"webm", @"m4a", @"mka", nil]; });
     return exts;
 }
 
@@ -2185,11 +2192,12 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @end
 
 BOOL YouModLibraryPlayerRemoteActive(void) {
-    return [YMLibraryPlayerController sharedController].active;
+    return [YMLibraryPlayerController sharedController].active || YMVLCPlayerRemoteActive();
 }
 
 BOOL YouModLibrarySeekByInterval(CGFloat delta) {
-    return [[YMLibraryPlayerController sharedController] seekByInterval:delta];
+    return [[YMLibraryPlayerController sharedController] seekByInterval:delta]
+        || YMVLCSeekByInterval(delta);
 }
 
 
@@ -4319,6 +4327,27 @@ static UIView *YMFindView(UIView *root, Class cls) {
         return;
     }
 
+    // Original container/codecs (MKV/WebM, AV1/VP9 + Opus): play as-is via
+    // MobileVLCKit, no conversion. Conversion stays as the fallback when
+    // VLCKit is absent or fails on the file.
+    __weak typeof(self) weakSelfForVLC = self;
+    if (YMVLCPlayQueue(queue, index, self, ^(YMLibraryRow *failedRow) {
+            __strong typeof(weakSelfForVLC) strongSelf = weakSelfForVLC;
+            if (strongSelf) {
+                YMLibraryRow *failed = failedRow ?: row;
+                NSInteger failedIndex = [queue indexOfObject:failed];
+                [strongSelf convertAndPlayQueue:queue
+                                          index:failedIndex == NSNotFound ? index : failedIndex
+                                            row:failed
+                                        fileURL:[NSURL fileURLWithPath:failed.path]];
+            }
+        })) return;
+
+    [self convertAndPlayQueue:queue index:index row:row fileURL:fileURL];
+}
+
+- (void)convertAndPlayQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index
+                        row:(YMLibraryRow *)row fileURL:(NSURL *)fileURL {
     UIAlertController *progress = [UIAlertController alertControllerWithTitle:LOC(@"LIBRARY_CONVERTING")
                                                                         message:nil
                                                                  preferredStyle:UIAlertControllerStyleAlert];

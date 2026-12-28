@@ -987,7 +987,7 @@
 "BACKGROUND_DOWNLOAD_DESC" = "Keeps downloads running when the app is backgrounded or the screen is locked, and restores the queue after a restart.";
 "DOWNLOAD_FORMAT" = "Download format";
 "DOWNLOAD_FORMAT_COMPATIBLE" = "MP4 (plays immediately)";
-"DOWNLOAD_FORMAT_MAXIMUM" = "Maximum quality (MKV)";
+"DOWNLOAD_FORMAT_MAXIMUM" = "Maximum quality (original MKV, plays in app)";
 "DOWNLOAD_QUEUE_RESTORED" = "Download queue restored";
 "DOWNLOAD_STORAGE" = "Storage";
 "DOWNLOAD_STORAGE_SUMMARY" = "Downloads: %@ · Free: %@";
