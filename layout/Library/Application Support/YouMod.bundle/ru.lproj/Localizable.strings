@@ -1008,6 +1008,7 @@
 "DUAL_CAPTIONS_TRANSCRIPT" = "Показать транскрипт";
 "LIBRARY_CONVERTING" = "Готовим к воспроизведению…";
 "LIBRARY_PLAYBACK_FAILED" = "Не удалось подготовить файл к воспроизведению в приложении";
+"LIBRARY_PLAYBACK_FAILED_NOTE" = "Попробуйте ещё раз или поделитесь файлом в другое приложение.";
 /* Playlist download */
 "PLAYLIST_DOWNLOAD" = "Скачать плейлист";
 "PLAYLIST_DOWNLOAD_LOADING" = "Загружаю плейлист…";
@@ -1082,5 +1083,3 @@
 "PLAYER_LOCK_CONTROLS" = "Заблокировать контролы";
 "PLAYER_UNLOCK_CONTROLS" = "Разблокировать контролы";
 "PLAYER_PIP" = "Картинка в картинке";
-"PLAYER_PIP_VLC_NOTE" = "Картинка в картинке для этого формата работает через конвертированную копию в системном плеере. Конвертировать и запустить PiP?";
-"PLAYER_PIP_CONVERT" = "Конвертировать и PiP";

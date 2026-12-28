@@ -103,6 +103,7 @@ enum {
 @property (nonatomic, strong) NSTimer *sleepTimer;
 @property (nonatomic, assign) NSInteger sleepMinutes; // 0 off, -1 end of video
 @property (nonatomic, assign) BOOL wasPlayingBeforeBackground;
+@property (nonatomic, assign) NSUInteger routeGeneration;
 - (NSTimeInterval)currentTime;
 - (BOOL)isPlaying;
 - (void)seekTo:(NSTimeInterval)seconds;
@@ -114,7 +115,6 @@ BOOL YMVLCPlayerIsPlaying(void) {
     YMVLCPlayerViewController *vc = gYMVLCActivePlayer;
     return vc && ([vc isPlaying] || vc.wasPlayingBeforeBackground);
 }
-extern void YouModLibraryRequestAutoPiPOnNextStart(void);
 BOOL YMVLCSeekByInterval(CGFloat delta) {
     YMVLCPlayerViewController *vc = gYMVLCActivePlayer;
     if (!vc) return NO;
@@ -195,7 +195,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     close.frame = CGRectMake(16, 48, 44, 44);
     [self.controlsView addSubview:close];
 
-    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 344, 44)];
+    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 292, 44)];
     self.titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     self.titleLabel.textColor = UIColor.whiteColor;
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
@@ -205,7 +205,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
     // AirPlay route picker: libVLC renders video itself, so AirPlay
     // carries audio only here (note in the ... menu); no fake video claim.
-    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] initWithFrame:CGRectMake(w - 268, 48, 44, 44)];
+    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] initWithFrame:CGRectMake(w - 216, 48, 44, 44)];
     routePicker.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     routePicker.tintColor = UIColor.whiteColor;
     routePicker.activeTintColor = [YMHelpers accentColor];
@@ -214,22 +214,17 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     routePicker.accessibilityLabel = LOC(@"PLAYER_AIRPLAY");
     [self.controlsView addSubview:routePicker];
     self.captionsButton = [self controlButton:@"captions.bubble" action:@selector(captionsTapped)];
-    self.captionsButton.frame = CGRectMake(w - 216, 48, 44, 44);
+    self.captionsButton.frame = CGRectMake(w - 164, 48, 44, 44);
     self.captionsButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.captionsButton.accessibilityLabel = LOC(@"CAPTION_BUTTON");
     [self.controlsView addSubview:self.captionsButton];
     UIButton *language = [self controlButton:@"globe" action:@selector(languageTapped)];
-    language.frame = CGRectMake(w - 164, 48, 44, 44);
+    language.frame = CGRectMake(w - 112, 48, 44, 44);
     language.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     language.accessibilityLabel = LOC(@"VLC_LANGUAGES");
     [self.controlsView addSubview:language];
     self.moreButton = [self controlButton:@"ellipsis" action:@selector(moreTapped)];
     self.moreButton.frame = CGRectMake(w - 60, 48, 44, 44);
-    UIButton *pipButton = [self controlButton:@"pip.enter" action:@selector(pipTapped)];
-    pipButton.frame = CGRectMake(w - 112, 48, 44, 44);
-    pipButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    pipButton.accessibilityLabel = LOC(@"PLAYER_PIP");
-    [self.controlsView addSubview:pipButton];
     self.moreButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.moreButton.showsMenuAsPrimaryAction = YES;
     self.moreButton.accessibilityLabel = LOC(@"LIBRARY_PLAYER_MENU");
@@ -363,8 +358,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
             return;
         }
         if (self.index + 1 < (NSInteger)self.queue.count) {
-            self.index++;
-            [self loadCurrentRow];
+            [self goToIndex:self.index + 1];
         } else {
             [self closeTapped];
         }
@@ -384,7 +378,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 - (void)tick {
     if (!self.hasPlayed && self.loadStartedAt &&
         [[NSDate date] timeIntervalSinceDate:self.loadStartedAt] > 20) {
-        // Hung in Opening/Buffering: fall back to conversion, no black screen.
+        // Hung in Opening/Buffering: report failure, no black screen.
         YMLibraryRow *row = self.currentRow;
         void (^handler)(YMLibraryRow *) = self.failureHandler;
         [self teardown];
@@ -485,16 +479,44 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 - (void)previousTapped {
     [self pokeControls];
     if ([self currentTime] > 3 || self.index == 0) [self seekTo:0];
-    else { [self savePosition]; self.index--; [self loadCurrentRow]; }
+    else [self goToIndex:self.index - 1];
 }
 
 - (void)nextTapped {
     [self pokeControls];
-    if (self.index + 1 < (NSInteger)self.queue.count) {
-        [self savePosition];
-        self.index++;
-        [self loadCurrentRow];
-    }
+    if (self.index + 1 < (NSInteger)self.queue.count)
+        [self goToIndex:self.index + 1];
+}
+
+// Per-file routing inside the queue too: if AVPlayer can really play
+// the target file, continue there (PiP/AirPlay/HDR); otherwise stay
+// in VLC. Probe is cached and timeout-bounded, so this cannot hang.
+- (void)goToIndex:(NSInteger)index {
+    if (self.tornDown || index < 0 || index >= (NSInteger)self.queue.count) return;
+    [self savePosition];
+    YMLibraryRow *row = self.queue[index];
+    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    NSUInteger generation = ++self.routeGeneration;
+    __weak typeof(self) weakSelf = self;
+    [YMLibraryPlayerController probeURL:fileURL completion:^(BOOL avPlayerCanPlay) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.tornDown || strongSelf.routeGeneration != generation) return;
+        if (!avPlayerCanPlay) {
+            strongSelf.index = index;
+            [strongSelf loadCurrentRow];
+            return;
+        }
+        NSArray<YMLibraryRow *> *queue = strongSelf.queue;
+        UIViewController *presenter = strongSelf.presentingViewController;
+        [strongSelf teardown];
+        [strongSelf dismissViewControllerAnimated:YES completion:^{
+            if (presenter)
+                [[YMLibraryPlayerController sharedController] startWithQueue:queue
+                                                                        index:index
+                                                                  playableURL:fileURL
+                                                                    presenter:presenter];
+        }];
+    }];
 }
 
 - (void)speedTapped {
@@ -782,7 +804,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self pokeControls];
 }
 
-#pragma mark - Background playback / PiP
+#pragma mark - Background playback
 
 // libVLC has no PiP and iOS may pause it on backgrounding; keep the
 // audio going: playback session stays ours (YMLibrary audio-session
@@ -836,32 +858,6 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     self.wasPlayingBeforeBackground = NO;
     [self updateNowPlaying];
     [self pokeControls];
-}
-
-// No fake PiP: libVLC video cannot enter system PiP. Offer the real
-// route — converted copy in AVPlayer, PiP starts automatically there.
-- (void)pipTapped {
-    [self pokeControls];
-    [self.hideTimer invalidate];
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:LOC(@"PLAYER_PIP") message:LOC(@"PLAYER_PIP_VLC_NOTE")
-                  preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"PLAYER_PIP_CONVERT")
-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            YMLibraryRow *row = strongSelf.currentRow;
-            void (^handler)(YMLibraryRow *) = strongSelf.failureHandler;
-            [strongSelf savePosition];
-            YouModLibraryRequestAutoPiPOnNextStart();
-            [strongSelf teardown];
-            [strongSelf dismissViewControllerAnimated:YES completion:^{ if (handler) handler(row); }];
-        }]];
-    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
-        style:UIAlertActionStyleCancel
-        handler:^(__unused UIAlertAction *action) { [weakSelf pokeControls]; }]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)closeTapped {

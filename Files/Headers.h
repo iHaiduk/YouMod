@@ -662,10 +662,9 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 
 @interface YMLibraryPlayerController : NSObject
 + (instancetype)sharedController;
++ (void)probeURL:(NSURL *)url completion:(void (^)(BOOL avPlayerCanPlay))completion;
++ (void)presentPlaybackFailureForRow:(YMLibraryRow *)row presenter:(UIViewController *)presenter;
 @property (nonatomic, readonly, getter=isActive) BOOL active;
-// Directly playable URL (original file or cached conversion), nil when conversion is needed first.
-+ (NSURL *)readyPlayableURLForRow:(YMLibraryRow *)row;
-+ (void)convertRow:(YMLibraryRow *)row completion:(void (^)(NSURL *convertedURL, NSString *failure))completion;
 - (void)startWithQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index playableURL:(NSURL *)playableURL presenter:(UIViewController *)presenter;
 - (BOOL)seekByInterval:(CGFloat)delta;
 // The VC is passed so callbacks from a superseded player (restarted while
@@ -747,6 +746,7 @@ extern BOOL YouModLibrarySeekByInterval(CGFloat delta);
 @property (nonatomic, assign) BOOL privateAuthWasBackgrounded;
 @property (nonatomic, assign) BOOL isSelectionMode;
 @property (nonatomic, strong) NSMutableSet<NSIndexPath *> *selectedIndexPaths;
+@property (nonatomic, assign) NSUInteger probeGeneration;
 @property (nonatomic, assign) BOOL isEnteringPlaylist;
 @property (nonatomic, assign) BOOL isExitingPlaylist;
 - (NSString *)displayTitleForSort:(NSString *)sort isSelected:(BOOL)selected;

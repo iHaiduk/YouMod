@@ -1010,6 +1010,7 @@
 "DUAL_CAPTIONS_TRANSCRIPT" = "Show transcript";
 "LIBRARY_CONVERTING" = "Preparing for playback…";
 "LIBRARY_PLAYBACK_FAILED" = "Could not prepare this file for in-app playback";
+"LIBRARY_PLAYBACK_FAILED_NOTE" = "Try again, or share the file to another app.";
 /* Playlist download */
 "PLAYLIST_DOWNLOAD" = "Download playlist";
 "PLAYLIST_DOWNLOAD_LOADING" = "Loading playlist…";
@@ -1084,5 +1085,3 @@
 "PLAYER_LOCK_CONTROLS" = "Lock controls";
 "PLAYER_UNLOCK_CONTROLS" = "Unlock controls";
 "PLAYER_PIP" = "Picture in Picture";
-"PLAYER_PIP_VLC_NOTE" = "Picture in Picture for this format works through a converted copy in the system player. Convert and start PiP?";
-"PLAYER_PIP_CONVERT" = "Convert and PiP";

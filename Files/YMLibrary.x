@@ -1,6 +1,7 @@
 #import "Headers.h"
 #import <UserNotifications/UserNotifications.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <CoreVideo/CoreVideo.h>
 
 // Dual captions in downloaded files: sidecar discovery/lifecycle lives in
 // YMDownload.x, the VTT parser + overlay rows in DualCaptions.x (cues are
@@ -783,15 +784,15 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *order; // queue indices in playback order
 @property (nonatomic, assign) NSInteger orderPosition;
 @property (nonatomic, assign) NSInteger index;        // queue index of the loaded item
-@property (nonatomic, assign) NSInteger pendingIndex; // queue index being converted, -1 when none
-@property (nonatomic, assign) NSUInteger generation;  // invalidates stale conversion completions
+@property (nonatomic, assign) NSInteger pendingIndex; // queue index being probed, -1 when none
+@property (nonatomic, assign) NSUInteger generation;  // invalidates stale probe completions
 @property (nonatomic, strong) YMLibraryPlayerViewController *playerVC;
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, weak) AVPlayerItem *observedItem; // the item we added KVO/notification observers to
 @property (nonatomic, copy) NSDictionary *savedNowPlayingInfo; // YouTube's, restored on teardown
 @property (nonatomic, strong) YMLibraryRow *currentRow;
 @property (nonatomic, strong) NSURL *currentPlayableURL;
-@property (nonatomic, strong) NSMutableSet<NSString *> *conversionFallbackPaths;
+@property (nonatomic, weak) UIViewController *presenter;
 @property (nonatomic, assign) BOOL shuffle;
 @property (nonatomic, assign) YMLibraryRepeatMode repeatMode;
 @property (nonatomic, assign) float playbackRate;
@@ -818,7 +819,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, assign) NSInteger aspectMode; // 0 fit, 1 fill, 2 stretch
 @property (nonatomic, strong) NSTimer *sleepTimer;
 @property (nonatomic, assign) NSInteger sleepMinutes; // 0 off, -1 end of video
-@property (nonatomic, strong) UIView *convertingView;
+@property (nonatomic, strong) UIView *probingView;
 @property (nonatomic, strong) UIImageView *audioArtworkView;
 @property (nonatomic, strong) UILabel *audioTitleLabel;
 @property (nonatomic, strong) NSTimer *overlayFadeTimer;
@@ -835,6 +836,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, strong) id sidecarPeriodicObserver;
 @property (nonatomic, assign) NSUInteger sidecarGeneration;
 @property (nonatomic, assign) BOOL sidecarOverlayEnabled;
+- (void)handOffToVLCAtIndex:(NSInteger)index;
++ (void)presentPlaybackFailureForRow:(YMLibraryRow *)row presenter:(UIViewController *)presenter;
 - (void)loadSidecarCaptionsForRow:(YMLibraryRow *)row;
 - (void)clearSidecarCaptions;
 - (BOOL)sidecarCaptionsActive;
@@ -877,112 +880,117 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         _sidecarOverlayEnabled = YES;
         _remoteTargets = [NSMutableArray array];
         _savedCommandStates = [NSMutableArray array];
-        _conversionFallbackPaths = [NSMutableSet set];
     }
     return self;
 }
 
-#pragma mark - Resolving a playable file (conversion shared with the library tap path)
+#pragma mark - Routing probe: can AVPlayer really play this exact file?
 
-+ (BOOL)assetIsPlayable:(NSURL *)url {
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    // The deprecated isPlayable flag reports NO for playable m4a audio, so decide from the
-    // tracks the asset exposes: m4a/AAC has an audio track, mka/mkv containers expose none.
-    NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    NSArray<AVAssetTrack *> *audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-    if (videoTracks.count == 0 && audioTracks.count == 0) return NO;
-    // A track existing is not enough: an AV1/VP9 MP4 on a chip without hardware
-    // decode exposes a track, then fails or shows black. Route those to the
-    // conversion cache instead. HDR metadata rides along in direct playback.
-    for (AVAssetTrack *track in videoTracks) {
-        for (id desc in track.formatDescriptions) {
-            CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)desc;
-            FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
-            if ((codec == 'av01' || codec == 'vp09') && !VTIsHardwareDecodeSupported(codec)) {
-                return NO;
-            }
-        }
-    }
-    // Same for audio: an MP4 whose audio is only TrueHD/DTS/Opus exposes
-    // tracks but AVPlayer plays it silent. Route those to VLC, which
-    // decodes them. AAC/ALAC/FLAC/MP3/PCM and Dolby AC-3/E-AC-3 (incl.
-    // Atmos JOC) stay native; one native track is enough, a secondary
-    // non-native dub does not exile the whole file from AVPlayer.
-    if (audioTracks.count == 0) return YES;
-    for (AVAssetTrack *track in audioTracks) {
-        for (id desc in track.formatDescriptions) {
-            CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)desc;
-            FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
-            if (codec == 'mp4a' || codec == 'ac-3' || codec == 'ec-3' ||
-                codec == 'alac' || codec == 'fLaC' || codec == 'sowt' || codec == 'twos' ||
-                codec == '.mp3' || codec == 'samr' || codec == 'lpcm' ||
-                codec == 'in24' || codec == 'fl32') {
-                return YES;
-            }
-        }
-    }
-    return NO;
+// No extension/codec lists: the file itself is tested. AVAsset must load
+// as playable with tracks, and AVAssetReader must actually decode the
+// first video frame and first audio sample. That automatically picks up
+// future iOS codec support. Bounded by a timeout: a hung probe routes
+// to VLC, never to an eternal spinner. Results are cached per file
+// identity (path+size+mtime) and iOS version, so re-opening is instant
+// and a changed file or OS update is re-tested.
+static NSString * const kYMProbeCacheDefaultsKey = @"YouModAVPlayerProbeCacheV1";
+
++ (NSString *)probeCacheKeyForURL:(NSURL *)url {
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil];
+    if (!attrs) return nil;
+    return [NSString stringWithFormat:@"%@|%llu|%lld|%@",
+        url.path, [attrs[NSFileSize] unsignedLongLongValue],
+        (long long)[attrs[NSFileModificationDate] timeIntervalSince1970],
+        UIDevice.currentDevice.systemVersion];
 }
 
-// Cached conversion, keyed by name+size+mtime so a re-download reconverts.
-+ (NSURL *)convertedCacheURLForRow:(YMLibraryRow *)row {
-    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil];
-    NSString *cacheKey = [NSString stringWithFormat:@"%@-%llu-%lld",
-        fileURL.lastPathComponent.stringByDeletingPathExtension,
-        [attrs[NSFileSize] unsignedLongLongValue],
-        (long long)[attrs[NSFileModificationDate] timeIntervalSince1970]];
-    NSURL *cacheDir = [[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory
-                                                               inDomains:NSUserDomainMask] firstObject]
-                       URLByAppendingPathComponent:@"YouModPlaybackCache" isDirectory:YES];
-    [[NSFileManager defaultManager] createDirectoryAtURL:cacheDir
-                             withIntermediateDirectories:YES attributes:nil error:nil];
-    return [cacheDir URLByAppendingPathComponent:
-        [cacheKey stringByAppendingPathExtension:row.isAudio ? @"m4a" : @"mp4"]];
++ (void)markProbeFailedForURL:(NSURL *)url {
+    NSString *key = [self probeCacheKeyForURL:url];
+    if (!key) return;
+    NSMutableDictionary *cache = [[[NSUserDefaults standardUserDefaults]
+        dictionaryForKey:kYMProbeCacheDefaultsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    cache[key] = @NO;
+    [[NSUserDefaults standardUserDefaults] setObject:cache forKey:kYMProbeCacheDefaultsKey];
 }
 
-+ (NSURL *)readyPlayableURLForRow:(YMLibraryRow *)row {
-    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
-    // A file whose direct playback already failed this session goes straight
-    // to its conversion cache on re-entry instead of failing again.
-    if ([[YMLibraryPlayerController sharedController].conversionFallbackPaths containsObject:row.path]) {
-        NSURL *cached = [self convertedCacheURLForRow:row];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:cached.path]
-            && [self assetIsPlayable:cached]) return cached;
++ (void)probeURL:(NSURL *)url completion:(void (^)(BOOL avPlayerCanPlay))completion {
+    NSString *key = [self probeCacheKeyForURL:url];
+    NSNumber *cached = key ? [[NSUserDefaults standardUserDefaults]
+        dictionaryForKey:kYMProbeCacheDefaultsKey][key] : nil;
+    if (cached) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(cached.boolValue); });
+        return;
     }
-    if ([self assetIsPlayable:fileURL]) return fileURL;
-    NSURL *convertedURL = [self convertedCacheURLForRow:row];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]) {
-        if ([self assetIsPlayable:convertedURL]) return convertedURL;
-        [[NSFileManager defaultManager] removeItemAtURL:convertedURL error:nil];
-    }
-    return nil;
-}
-
-+ (void)convertRow:(YMLibraryRow *)row completion:(void (^)(NSURL *convertedURL, NSString *failure))completion {
-    NSURL *fileURL = [NSURL fileURLWithPath:row.path];
-    NSURL *convertedURL = [self convertedCacheURLForRow:row];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // Reuse a playable cache from an earlier session instead of re-encoding.
-        if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]
-            && [YMLibraryPlayerController assetIsPlayable:convertedURL]) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) completion(convertedURL, nil);
-            });
-            return;
+    __block BOOL finished = NO;
+    void (^finish)(BOOL, BOOL) = ^(BOOL playable, BOOL cacheResult) {
+        @synchronized (url) {
+            if (finished) return;
+            finished = YES;
         }
-        NSString *failure = nil;
-        BOOL ok = YMFFmpegConvertForPlayback(fileURL, convertedURL, &failure);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) completion(ok ? convertedURL : nil, failure);
-        });
+        if (cacheResult && key) {
+            NSMutableDictionary *cache = [[[NSUserDefaults standardUserDefaults]
+                dictionaryForKey:kYMProbeCacheDefaultsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+            cache[key] = @(playable);
+            [[NSUserDefaults standardUserDefaults] setObject:cache forKey:kYMProbeCacheDefaultsKey];
+        }
+        NSLog(@"[YouMod][LibraryPlayer] probe %@ -> %@", url.lastPathComponent,
+              playable ? @"AVPlayer" : @"VLC");
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(playable); });
+    };
+    // Timeout routes to VLC and is not cached: it may be transient.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @synchronized (url) { if (finished) return; }
+        NSLog(@"[YouMod][LibraryPlayer] probe timeout: %@", url.lastPathComponent);
+        finish(NO, NO);
     });
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    [asset loadValuesAsynchronouslyForKeys:@[@"playable", @"tracks", @"duration"] completionHandler:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @synchronized (url) { if (finished) return; }
+            NSError *error = nil;
+            if ([asset statusOfValueForKey:@"playable" error:&error] != AVKeyValueStatusLoaded ||
+                [asset statusOfValueForKey:@"tracks" error:&error] != AVKeyValueStatusLoaded ||
+                !asset.playable) { finish(NO, YES); return; }
+            NSArray<AVAssetTrack *> *video = [asset tracksWithMediaType:AVMediaTypeVideo];
+            NSArray<AVAssetTrack *> *audio = [asset tracksWithMediaType:AVMediaTypeAudio];
+            if (video.count == 0 && audio.count == 0) { finish(NO, YES); return; }
+            @try {
+                AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
+                if (!reader) { finish(NO, YES); return; }
+                NSMutableArray<AVAssetReaderTrackOutput *> *outputs = [NSMutableArray array];
+                // The enabled (default) track of each type is what AVPlayer
+                // would play; that is the one that must decode.
+                for (NSArray<AVAssetTrack *> *tracks in @[video, audio]) {
+                    if (tracks.count == 0) continue;
+                    AVAssetTrack *track = tracks.firstObject;
+                    for (AVAssetTrack *candidate in tracks)
+                        if (candidate.enabled) { track = candidate; break; }
+                    NSDictionary *settings = [track.mediaType isEqualToString:AVMediaTypeVideo]
+                        ? @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) }
+                        : @{ AVFormatIDKey: @(kAudioFormatLinearPCM) };
+                    AVAssetReaderTrackOutput *output =
+                        [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:settings];
+                    if (![reader canAddOutput:output]) { finish(NO, YES); return; }
+                    [reader addOutput:output];
+                    [outputs addObject:output];
+                }
+                if (![reader startReading]) { finish(NO, YES); return; }
+                for (AVAssetReaderTrackOutput *output in outputs) {
+                    CMSampleBufferRef sample = [output copyNextSampleBuffer];
+                    if (!sample) { [reader cancelReading]; finish(NO, YES); return; }
+                    CFRelease(sample);
+                }
+                [reader cancelReading];
+                finish(YES, YES);
+            } @catch (__unused NSException *exception) {
+                finish(NO, YES);
+            }
+        });
+    }];
 }
 
 #pragma mark - Starting / stopping
-
-static NSDate *ymLibraryAutoPiPRequestedAt = nil;
-void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt = [NSDate date]; }
 
 - (void)startPictureInPicture {
     AVPlayerViewController *vc = self.playerVC;
@@ -1018,6 +1026,7 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
     YouModPauseAllPlayers();
 
     self.queue = queue;
+    self.presenter = presenter;
     self.shuffle = NO;
     self.repeatMode = YMLibraryRepeatModeOff;
     self.order = [NSMutableArray arrayWithCapacity:queue.count];
@@ -1071,20 +1080,6 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
         // Pausing YouTube's player above can make YouTube release the audio session; take it back.
         YMLibraryActivatePlaybackSession();
         [weakSelf play];
-        if (ymLibraryAutoPiPRequestedAt &&
-            [[NSDate date] timeIntervalSinceDate:ymLibraryAutoPiPRequestedAt] < 180) {
-            ymLibraryAutoPiPRequestedAt = nil;
-            for (NSNumber *delay in @[@0.8, @2.0, @4.0]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    __strong typeof(weakSelf) strongSelf = weakSelf;
-                    if (strongSelf && strongSelf.active && !ymLibraryPiPActive)
-                        [strongSelf startPictureInPicture];
-                });
-            }
-        } else {
-            ymLibraryAutoPiPRequestedAt = nil;
-        }
     }];
 }
 
@@ -1235,52 +1230,90 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
     }
     YMLibraryRow *row = self.queue[index];
     [self saveCurrentPosition];
-    NSURL *readyURL = [YMLibraryPlayerController readyPlayableURLForRow:row];
-    if (readyURL) {
-        self.pendingIndex = -1;
-        self.generation++;
-        [self loadItemAtIndex:index playableURL:readyURL autoplay:YES];
-        return;
-    }
-    // MKV/MKA without a cached conversion: convert behind a spinner in the player.
-    // The current item stays loaded (paused) so a failure or a newer navigation
-    // never breaks the queue; the generation token drops stale completions.
     [self.player pause];
     self.pendingIndex = index;
     NSUInteger generation = ++self.generation;
-    self.convertingView.hidden = NO;
+    self.probingView.hidden = NO;
     [self updateNowPlaying];
     __weak typeof(self) weakSelf = self;
-    [YMLibraryPlayerController convertRow:row completion:^(NSURL *convertedURL, NSString *failure) {
+    [YMLibraryPlayerController probeURL:[NSURL fileURLWithPath:row.path]
+                             completion:^(BOOL avPlayerCanPlay) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.active || strongSelf.generation != generation) return;
-        strongSelf.convertingView.hidden = YES;
+        strongSelf.probingView.hidden = YES;
         strongSelf.pendingIndex = -1;
-        if (convertedURL) {
-            [strongSelf loadItemAtIndex:index playableURL:convertedURL autoplay:YES];
+        if (avPlayerCanPlay) {
+            [strongSelf loadItemAtIndex:index
+                            playableURL:[NSURL fileURLWithPath:row.path] autoplay:YES];
         } else {
-            [strongSelf presentConversionFailure:failure row:row];
-            [strongSelf updateNowPlaying];
+            [strongSelf handOffToVLCAtIndex:index];
         }
     }];
 }
 
-- (void)presentConversionFailure:(NSString *)failure row:(YMLibraryRow *)row {
-    if (!self.playerVC.presentingViewController && !ymLibraryPiPActive) return;
+// AVPlayer cannot play this queue item: close the system player and
+// continue the same queue in VLC. No conversion, no spinner.
+- (void)handOffToVLCAtIndex:(NSInteger)index {
+    NSArray<YMLibraryRow *> *queue = self.queue;
+    UIViewController *presenter = self.presenter;
+    YMLibraryPlayerViewController *playerVC = self.playerVC;
+    BOOL foreground = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+    [self teardown];
+    playerVC.player = nil;
+    void (^present)(void) = ^{
+        UIViewController *host = presenter;
+        if (!host.view.window) {
+            // Library may be off-screen (PiP/background next): present
+            // from the topmost visible controller instead of losing it.
+            host = UIApplication.sharedApplication.keyWindow.rootViewController;
+            while (host.presentedViewController) host = host.presentedViewController;
+        }
+        if (!host) return;
+        __weak UIViewController *weakHost = host;
+        if (!YMVLCPlayQueue(queue, index, host, ^(YMLibraryRow *failedRow) {
+                [YMLibraryPlayerController presentPlaybackFailureForRow:failedRow
+                                                             presenter:weakHost];
+            })) {
+            [YMLibraryPlayerController presentPlaybackFailureForRow:queue[index]
+                                                         presenter:host];
+        }
+    };
+    void (^presentWhenActive)(void) = ^{
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+            present();
+            return;
+        }
+        __block id observer = nil;
+        observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+                        [[NSNotificationCenter defaultCenter] removeObserver:observer];
+                        present();
+                    }];
+    };
+    if (playerVC.presentingViewController)
+        [playerVC dismissViewControllerAnimated:foreground completion:presentWhenActive];
+    else
+        presentWhenActive();
+}
+
++ (void)presentPlaybackFailureForRow:(YMLibraryRow *)row presenter:(UIViewController *)presenter {
+    if (!presenter) return;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:LOC(@"LIBRARY_PLAYBACK_FAILED")
-                         message:failure
+                         message:LOC(@"LIBRARY_PLAYBACK_FAILED_NOTE")
                   preferredStyle:UIAlertControllerStyleAlert];
     NSURL *fileURL = row.path ? [NSURL fileURLWithPath:row.path] : nil;
-    __weak typeof(self) weakSelf = self;
+    __weak UIViewController *weakPresenter = presenter;
     if (fileURL) [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_SHARE")
                                                style:UIAlertActionStyleDefault
                                              handler:^(__unused UIAlertAction *action) {
-        YouModShareItem(fileURL, weakSelf.playerVC, nil);
+        YouModShareItem(fileURL, weakPresenter, nil);
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
                                                style:UIAlertActionStyleCancel handler:nil]];
-    [self.playerVC presentViewController:alert animated:YES completion:nil];
+    [presenter presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)playNext {
@@ -1354,7 +1387,7 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
     self.currentPlayableURL = playableURL;
     NSInteger position = [self.order indexOfObject:@(index)];
     if (position != NSNotFound) self.orderPosition = position;
-    self.convertingView.hidden = YES;
+    self.probingView.hidden = YES;
 
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:playableURL];
     self.observedItem = item;
@@ -1622,8 +1655,8 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
     // conversion spinner stay clickable/visible above them.
     if (self.overlayBar) [host bringSubviewToFront:self.overlayBar];
     if (self.unlockButton && !self.unlockButton.hidden) [host bringSubviewToFront:self.unlockButton];
-    if (self.convertingView && !self.convertingView.hidden)
-        [host bringSubviewToFront:self.convertingView];
+    if (self.probingView && !self.probingView.hidden)
+        [host bringSubviewToFront:self.probingView];
 }
 
 #pragma mark - Transport
@@ -1773,33 +1806,12 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
             [self updateNowPlaying];
         } else if (item.status == AVPlayerItemStatusFailed && self.active) {
             NSLog(@"[YouMod][LibraryPlayer] item failed: %@", item.error);
-            // Direct playback failed (unsupported codec/profile on this chip):
-            // fall back to the conversion cache once per file instead of a
-            // dead-end alert. Resume position, queue, rate and captions are
-            // reapplied by loadItemAtIndex, so nothing else changes.
+            // Probe said playable but playback failed anyway: cache the
+            // verdict as failed and continue this item in VLC. No conversion.
             YMLibraryRow *row = self.currentRow;
-            NSURL *cacheURL = row ? [YMLibraryPlayerController convertedCacheURLForRow:row] : nil;
-            BOOL alreadyConverted = cacheURL && [self.currentPlayableURL.path isEqualToString:cacheURL.path];
-            if (row && !alreadyConverted && ![self.conversionFallbackPaths containsObject:row.path]) {
-                [self.conversionFallbackPaths addObject:row.path];
-                NSInteger index = self.index;
-                NSUInteger generation = ++self.generation;
-                self.pendingIndex = index;
-                self.convertingView.hidden = NO;
-                __weak typeof(self) weakSelf = self;
-                [YMLibraryPlayerController convertRow:row completion:^(NSURL *convertedURL, NSString *failure) {
-                    __strong typeof(weakSelf) strongSelf = weakSelf;
-                    if (!strongSelf || !strongSelf.active || strongSelf.generation != generation) return;
-                    strongSelf.convertingView.hidden = YES;
-                    strongSelf.pendingIndex = -1;
-                    if (convertedURL) {
-                        [strongSelf loadItemAtIndex:index playableURL:convertedURL autoplay:YES];
-                    } else {
-                        [strongSelf presentConversionFailure:failure row:row];
-                    }
-                }];
-            } else {
-                [self presentConversionFailure:item.error.localizedDescription row:row];
+            if (row) {
+                [YMLibraryPlayerController markProbeFailedForURL:[NSURL fileURLWithPath:row.path]];
+                [self handOffToVLCAtIndex:self.index];
             }
         }
     } else {
@@ -2037,33 +2049,33 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt 
         [self.overlayBar.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-12],
     ]];
 
-    // Conversion spinner pill, centered.
-    self.convertingView = [UIView new];
-    self.convertingView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-    self.convertingView.layer.cornerRadius = 14;
-    self.convertingView.hidden = YES;
-    self.convertingView.translatesAutoresizingMaskIntoConstraints = NO;
+    // Probe spinner pill, centered (bounded by the probe timeout).
+    self.probingView = [UIView new];
+    self.probingView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    self.probingView.layer.cornerRadius = 14;
+    self.probingView.hidden = YES;
+    self.probingView.translatesAutoresizingMaskIntoConstraints = NO;
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     spinner.color = [UIColor whiteColor];
     [spinner startAnimating];
     spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *convertingLabel = [UILabel new];
-    convertingLabel.text = LOC(@"LIBRARY_CONVERTING");
-    convertingLabel.textColor = [UIColor whiteColor];
-    convertingLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    convertingLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.convertingView addSubview:spinner];
-    [self.convertingView addSubview:convertingLabel];
-    [overlay addSubview:self.convertingView];
+    UILabel *probingLabel = [UILabel new];
+    probingLabel.text = LOC(@"LIBRARY_CONVERTING");
+    probingLabel.textColor = [UIColor whiteColor];
+    probingLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    probingLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.probingView addSubview:spinner];
+    [self.probingView addSubview:probingLabel];
+    [overlay addSubview:self.probingView];
     [NSLayoutConstraint activateConstraints:@[
-        [self.convertingView.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
-        [self.convertingView.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor],
-        [spinner.leadingAnchor constraintEqualToAnchor:self.convertingView.leadingAnchor constant:14],
-        [spinner.centerYAnchor constraintEqualToAnchor:self.convertingView.centerYAnchor],
-        [convertingLabel.leadingAnchor constraintEqualToAnchor:spinner.trailingAnchor constant:10],
-        [convertingLabel.trailingAnchor constraintEqualToAnchor:self.convertingView.trailingAnchor constant:-14],
-        [convertingLabel.topAnchor constraintEqualToAnchor:self.convertingView.topAnchor constant:12],
-        [convertingLabel.bottomAnchor constraintEqualToAnchor:self.convertingView.bottomAnchor constant:-12],
+        [self.probingView.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
+        [self.probingView.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor],
+        [spinner.leadingAnchor constraintEqualToAnchor:self.probingView.leadingAnchor constant:14],
+        [spinner.centerYAnchor constraintEqualToAnchor:self.probingView.centerYAnchor],
+        [probingLabel.leadingAnchor constraintEqualToAnchor:spinner.trailingAnchor constant:10],
+        [probingLabel.trailingAnchor constraintEqualToAnchor:self.probingView.trailingAnchor constant:-14],
+        [probingLabel.topAnchor constraintEqualToAnchor:self.probingView.topAnchor constant:12],
+        [probingLabel.bottomAnchor constraintEqualToAnchor:self.probingView.bottomAnchor constant:-12],
     ]];
 
     // Audio files get artwork + title instead of a black screen.
@@ -4500,11 +4512,10 @@ static UIView *YMFindView(UIView *root, Class cls) {
     }
 }
 
-// Tap = play inside the app, with the currently displayed list (minus playlist
-// rows; an open playlist's contents are already the rows) as the playback queue.
-// Downloads are often mkv/mka (best-quality VP9/AV1/Opus), which AVPlayer cannot
-// open; those are converted once into a cached mp4/m4a. Sharing stays in the
-// ellipsis menu.
+// Tap = play inside the app, with the currently displayed list (minus
+// playlist rows) as the playback queue. Routing is by real probe of the
+// exact file: AVPlayer if it can decode it (PiP, AirPlay, background,
+// HDR), otherwise VLC as-is. No conversion anywhere in this path.
 - (void)playLibraryFileAtURL:(NSURL *)fileURL row:(YMLibraryRow *)row {
     NSMutableArray<YMLibraryRow *> *queue = [NSMutableArray array];
     NSInteger index = -1;
@@ -4515,69 +4526,33 @@ static UIView *YMFindView(UIView *root, Class cls) {
     }
     if (index < 0) { queue = [@[row] mutableCopy]; index = 0; }
 
-    NSURL *readyURL = [YMLibraryPlayerController readyPlayableURLForRow:row];
-    if (readyURL) {
-        [[YMLibraryPlayerController sharedController] startWithQueue:queue index:index playableURL:readyURL presenter:self];
-        return;
-    }
-
-    // Original container/codecs (MKV/WebM, AV1/VP9 + Opus): play as-is via
-    // MobileVLCKit, no conversion. Conversion stays as the fallback when
-    // VLCKit is absent or fails on the file.
-    __weak typeof(self) weakSelfForVLC = self;
-    if (YMVLCPlayQueue(queue, index, self, ^(YMLibraryRow *failedRow) {
-            __strong typeof(weakSelfForVLC) strongSelf = weakSelfForVLC;
-            if (strongSelf) {
-                YMLibraryRow *failed = failedRow ?: row;
-                NSInteger failedIndex = [queue indexOfObject:failed];
-                [strongSelf convertAndPlayQueue:queue
-                                          index:failedIndex == NSNotFound ? index : failedIndex
-                                            row:failed
-                                        fileURL:[NSURL fileURLWithPath:failed.path]];
-            }
-        })) return;
-
-    [self convertAndPlayQueue:queue index:index row:row fileURL:fileURL];
-}
-
-- (void)convertAndPlayQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index
-                        row:(YMLibraryRow *)row fileURL:(NSURL *)fileURL {
-    UIAlertController *progress = [UIAlertController alertControllerWithTitle:LOC(@"LIBRARY_CONVERTING")
-                                                                        message:nil
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
-        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [progress.view addSubview:spinner];
-    [NSLayoutConstraint activateConstraints:@[
-        [spinner.centerXAnchor constraintEqualToAnchor:progress.view.centerXAnchor],
-        [spinner.bottomAnchor constraintEqualToAnchor:progress.view.bottomAnchor constant:-20],
-    ]];
-    [spinner startAnimating];
-    [self presentViewController:progress animated:YES completion:nil];
-
+    NSUInteger generation = ++self.probeGeneration;
+    __block BOOL probeDone = NO;
     __weak typeof(self) weakSelf = self;
-    [YMLibraryPlayerController convertRow:row completion:^(NSURL *convertedURL, NSString *failure) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        [progress dismissViewControllerAnimated:YES completion:^{
-            if (!strongSelf) return;
-            if (convertedURL) {
-                [[YMLibraryPlayerController sharedController] startWithQueue:queue index:index playableURL:convertedURL presenter:strongSelf];
-            } else {
-                UIAlertController *alert = [UIAlertController
-                    alertControllerWithTitle:LOC(@"LIBRARY_PLAYBACK_FAILED")
-                                     message:failure
-                              preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:LOC(@"LIBRARY_SHARE")
-                                                           style:UIAlertActionStyleDefault
-                                                         handler:^(__unused UIAlertAction *action) {
-                    YouModShareItem(fileURL, strongSelf, nil);
-                }]];
-                [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
-                                                           style:UIAlertActionStyleCancel handler:nil]];
-                [strongSelf presentViewController:alert animated:YES completion:nil];
-            }
-        }];
+        if (strongSelf && !probeDone && strongSelf.probeGeneration == generation)
+            YouModShowPill(LOC(@"LIBRARY_CONVERTING"), YES);
+    });
+    [YMLibraryPlayerController probeURL:fileURL completion:^(BOOL avPlayerCanPlay) {
+        probeDone = YES;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.probeGeneration != generation) return;
+        if (avPlayerCanPlay) {
+            [[YMLibraryPlayerController sharedController] startWithQueue:queue
+                                                                    index:index
+                                                              playableURL:fileURL
+                                                                presenter:strongSelf];
+            return;
+        }
+        __weak typeof(strongSelf) weakStrong = strongSelf;
+        if (!YMVLCPlayQueue(queue, index, strongSelf, ^(YMLibraryRow *failedRow) {
+                [YMLibraryPlayerController presentPlaybackFailureForRow:failedRow ?: row
+                                                             presenter:weakStrong];
+            })) {
+            [YMLibraryPlayerController presentPlaybackFailureForRow:row presenter:strongSelf];
+        }
     }];
 }
 
