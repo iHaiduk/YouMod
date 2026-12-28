@@ -155,7 +155,16 @@ NSString *YouModSanitizedFileName(NSString *name) {
         while ([trimmed containsString:@"  "]) {
             trimmed = [trimmed stringByReplacingOccurrencesOfString:@"  " withString:@" "];
         }
-        if (trimmed.length >= 121) trimmed = [trimmed substringToIndex:120];
+        if (trimmed.length >= 121) {
+            // Keep a trailing " [videoID]" tag: the queue verifies the
+            // finished download by that suffix, and truncating it off a
+            // long title made a saved file look missing.
+            NSRange tag = [trimmed rangeOfString:@" \\[A-Za-z0-9_-]{11}\\]$" options:NSRegularExpressionSearch];
+            trimmed = tag.location == NSNotFound
+                ? [trimmed substringToIndex:120]
+                : [[trimmed substringToIndex:120 - (trimmed.length - tag.location)]
+                   stringByAppendingString:[trimmed substringFromIndex:tag.location]];
+        }
         out = trimmed.length > 0 ? trimmed : @"YouTube Video";
     }
     return out;
@@ -608,7 +617,7 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
     NSString *ext = video
         ? ((YMCodecIsApplePlayable(video.codec, YES) && audioOK) ? @"mp4" : @"mkv")
         : (audioOK ? @"m4a" : @"mka");
-    NSURL *output = YouModUniqueFileURL(fileName, ext);
+    __block NSURL *output = nil;
     unsigned long long totalBytes = 0;
     for (NSURL *url in (@[videoURL ?: (id)[NSNull null]])) {
         if (![url isKindOfClass:[NSURL class]]) continue;
@@ -625,7 +634,27 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
         if (generation != gYMDownloadGeneration) return;
         [gYMDownloadProgressView updateProgress:1.0 title:LOC(@"MERGING_VID") subtitle:nil];
     });
-    YMFFmpegMuxTracks(videoURL, audioURLs, audioFormats, subtitles, output, ^(BOOL success, NSString *failure) {
+    // Finalization ladder: a mux failure at 100% must not dead-end a
+    // complete download. Retry without muxed subtitles (sidecars are
+    // still written), then in the Matroska container, which accepts
+    // every codec pair MP4 rejects. Tracks/partials are kept throughout,
+    // so even a later manual Retry only redoes this merging.
+    NSMutableArray<NSDictionary *> *attempts = [NSMutableArray arrayWithObject:@{@"ext": ext, @"subs": @YES}];
+    if (subtitles.count > 0) [attempts addObject:@{@"ext": ext, @"subs": @NO}];
+    NSString *altExt = video ? @"mkv" : @"mka";
+    if (![ext isEqualToString:altExt]) {
+        [attempts addObject:@{@"ext": altExt, @"subs": @(subtitles.count > 0)}];
+        if (subtitles.count > 0) [attempts addObject:@{@"ext": altExt, @"subs": @NO}];
+    }
+    __block void (^runAttempt)(NSUInteger);
+    runAttempt = ^(NSUInteger attemptIndex) {
+    NSDictionary *attempt = attempts[attemptIndex];
+    output = YouModUniqueFileURL(fileName, attempt[@"ext"]);
+    NSArray<YMCaptionTrack *> *attemptSubtitles = [attempt[@"subs"] boolValue] ? subtitles : @[];
+    YMDownloadLog("finalize: mux attempt %lu/%lu ext=%{public}@ subtitles=%lu -> %{public}@",
+                  (unsigned long)attemptIndex + 1, (unsigned long)attempts.count,
+                  attempt[@"ext"], (unsigned long)attemptSubtitles.count, output.lastPathComponent);
+    YMFFmpegMuxTracks(videoURL, audioURLs, audioFormats, attemptSubtitles, output, ^(BOOL success, NSString *failure) {
         // Success is only success with a real file on disk.
         unsigned long long outputBytes = success
             ? [[[NSFileManager defaultManager] attributesOfItemAtPath:output.path error:nil][NSFileSize]
@@ -634,6 +663,21 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
             success = NO;
             failure = LOC(@"DOWNLOAD_FAILED");
         }
+        YMDownloadLog("finalize: mux attempt %lu %{public}s (%llu bytes)%{public}@",
+                      (unsigned long)attemptIndex + 1, success ? "ok" : "FAILED", outputBytes,
+                      success ? @"" : [@" — " stringByAppendingString:failure ?: @"?"]);
+        if (!success && attemptIndex + 1 < attempts.count
+                && generation == gYMDownloadGeneration) {
+            [[NSFileManager defaultManager] removeItemAtURL:output error:nil];
+            runAttempt(attemptIndex + 1);
+            return;
+        }
+        if (!success) {
+            failure = LOC(@"DOWNLOAD_MUX_FAILED");
+            if ([failure isEqualToString:@"DOWNLOAD_MUX_FAILED"])
+                failure = @"Downloaded, but the file could not be saved. Retry only redoes merging, without re-downloading.";
+        }
+        runAttempt = nil;   // ladder done; break the block retain cycle
         // A muxed file whose video track is seconds long under a full-length
         // audio track is a broken download, not a success (lost segment
         // parts once produced exactly that). MKV may not parse via
@@ -674,6 +718,7 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
                 return;
             }
             if (success) {
+                YMDownloadLog("finalize: saved to library %{public}@", output.lastPathComponent);
                 BOOL toPhotos = destination == YMDownloadDestinationPhotos && video && YouModFileIsPhotosCompatible(output);
                 // Sidecars only for a file that stays in the library; the VTT
                 // temp files are deleted right below, so copy them out first.
@@ -703,11 +748,17 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
                                        temporaries:@[] generation:generation];
             } else {
                 // Keep the downloaded tracks: retry resumes at the mux.
+                // The half-written output must go, or it pollutes the
+                // library and forces the retry onto a numbered name.
+                [[NSFileManager defaultManager] removeItemAtURL:output error:nil];
+                YMDownloadLog("finalize: FAILED, tracks kept for mux-only retry");
                 [YMDownloadHelpers failWithMessage:(failure ?: LOC(@"DOWNLOAD_FAILED"))
                                        temporaries:@[] generation:generation];
             }
         });
     });
+    };
+    runAttempt(0);
 }
 
 + (NSArray<NSURL *> *)existingDownloadsForFileName:(NSString *)fileName {
@@ -719,8 +770,19 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
                                                      includingPropertiesForKeys:nil
                                                                         options:NSDirectoryEnumerationSkipsHiddenFiles
                                                                           error:nil]) {
+        NSString *base = url.lastPathComponent.stringByDeletingPathExtension;
+        NSRange tag = [base rangeOfString:suffix options:NSBackwardsSearch];
+        NSString *rest = tag.location == NSNotFound ? nil
+            : [base substringFromIndex:tag.location + tag.length];
+        // Exact tag, or a numbered duplicate ("title [id] 2") from a
+        // re-download: both are this video saved in the library.
+        BOOL numbered = rest.length > 1 && [rest hasPrefix:@" "]
+            && [rest substringFromIndex:1].integerValue > 1
+            && [[rest substringFromIndex:1] rangeOfCharacterFromSet:
+                NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound;
         if ([exts containsObject:url.pathExtension.lowercaseString] &&
-            [url.lastPathComponent.stringByDeletingPathExtension hasSuffix:suffix]) [matches addObject:url];
+            (tag.location != NSNotFound && (rest.length == 0 || numbered)))
+            [matches addObject:url];
     }
     return matches;
 }

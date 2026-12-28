@@ -511,6 +511,8 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
                 attributesOfItemAtPath:url.path error:nil][NSFileSize] unsignedLongLongValue];
             if (size > 0) exists = YES;
         }
+        [YMPlayerResolver appendLog:[NSString stringWithFormat:
+            @"queue: %@ finalize verify fileInLibrary=%d", job.videoID, exists]];
         if (!exists) { ok = NO; err = YMQLoc(@"DOWNLOAD_FAILED", @"Download failed"); }
     }
     job.state = ok ? YMQueueStateDone : YMQueueStateFailed;
@@ -673,7 +675,9 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
             [self pump];
             return;
         }
-        if (!ok && j.autoRetries < kYMQueueAutoRetries && [self.jobs containsObject:j]) {
+        BOOL muxFailed = [err isEqualToString:YMQLoc(@"DOWNLOAD_MUX_FAILED",
+            @"Downloaded, but the file could not be saved. Retry only redoes merging, without re-downloading.")];
+        if (!ok && !muxFailed && j.autoRetries < kYMQueueAutoRetries && [self.jobs containsObject:j]) {
             // Same as tapping retry: resolve again and start over.
             j.autoRetries++;
             // A stall already survived a session refresh inside SABR and
