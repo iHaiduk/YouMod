@@ -104,6 +104,7 @@ enum {
 @property (nonatomic, assign) NSInteger sleepMinutes; // 0 off, -1 end of video
 @property (nonatomic, assign) BOOL wasPlayingBeforeBackground;
 - (NSTimeInterval)currentTime;
+- (BOOL)isPlaying;
 - (void)seekTo:(NSTimeInterval)seconds;
 @end
 
