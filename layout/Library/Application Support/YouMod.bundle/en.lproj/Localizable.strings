@@ -1083,3 +1083,6 @@
 "PLAYER_SHARE_FILE" = "Share file";
 "PLAYER_LOCK_CONTROLS" = "Lock controls";
 "PLAYER_UNLOCK_CONTROLS" = "Unlock controls";
+"PLAYER_PIP" = "Picture in Picture";
+"PLAYER_PIP_VLC_NOTE" = "Picture in Picture for this format works through a converted copy in the system player. Convert and start PiP?";
+"PLAYER_PIP_CONVERT" = "Convert and PiP";

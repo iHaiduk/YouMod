@@ -21,6 +21,7 @@ extern void YMDualHideCaptionRow(UILabel *label);
 // Original-format playback (MKV/WebM AV1/VP9+Opus) via MobileVLCKit.
 extern BOOL YMVLCIsAvailable(void);
 extern BOOL YMVLCPlayerRemoteActive(void);
+extern BOOL YMVLCPlayerIsPlaying(void);
 extern BOOL YMVLCSeekByInterval(CGFloat delta);
 extern BOOL YMVLCPlayQueue(NSArray<YMLibraryRow *> *queue, NSInteger index,
                            UIViewController *presenter,
@@ -500,6 +501,11 @@ static void ymAppendStreamLines(NSArray<NSDictionary *> *streams, NSMutableArray
     self.swipeActionsIconView.alpha = 0;
 }
 
+- (void)pipTapped {
+    [self pokeOverlay];
+    [self startPictureInPicture];
+}
+
 - (void)menuTapped {
     if (self.menuTappedHandler) self.menuTappedHandler(self.menuButton);
 }
@@ -607,7 +613,7 @@ static BOOL YMLibraryPlayerIsPlaying(void) {
 
 // YES while the audio session has to stay an active playback session for the library player.
 static BOOL YMLibraryHoldsAudioSession(void) {
-    return ymLibraryKeepAlive || YMLibraryPlayerIsPlaying();
+    return ymLibraryKeepAlive || YMLibraryPlayerIsPlaying() || YMVLCPlayerIsPlaying();
 }
 
 static BOOL YMLibraryBlocksCategory(AVAudioSessionCategory category) {
@@ -980,6 +986,28 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 
 #pragma mark - Starting / stopping
 
+static BOOL ymLibraryAutoPiPPending = NO;
+void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPPending = YES; }
+
+- (void)startPictureInPicture {
+    AVPlayerViewController *vc = self.playerVC;
+    if (!vc) return;
+    // AVPlayerViewController owns the PiP controller; reach it by KVC
+    // (key drift across iOS versions) or its own start selector.
+    for (NSString *key in @[@"_pictureInPictureController", @"pictureInPictureController"]) {
+        @try {
+            id pip = [vc valueForKey:key];
+            if ([pip isKindOfClass:[AVPictureInPictureController class]] &&
+                [(AVPictureInPictureController *)pip isPictureInPicturePossible]) {
+                [(AVPictureInPictureController *)pip startPictureInPicture];
+                return;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if ([vc respondsToSelector:@selector(startPictureInPicture)])
+        [vc performSelector:@selector(startPictureInPicture)];
+}
+
 - (void)startWithQueue:(NSArray<YMLibraryRow *> *)queue index:(NSInteger)index playableURL:(NSURL *)playableURL presenter:(UIViewController *)presenter {
     if (queue.count == 0 || index < 0 || index >= (NSInteger)queue.count || !presenter) return;
     if (self.active) {
@@ -1006,6 +1034,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 
     YMLibraryPlayerViewController *playerVC = [YMLibraryPlayerViewController new];
     playerVC.allowsPictureInPicturePlayback = YES;
+    if (@available(iOS 14.2, *))
+        playerVC.canStartPictureInPictureAutomaticallyFromInline = YES;
     playerVC.entersFullScreenWhenPlaybackBegins = YES;
     // No initial item: loadItemAtIndex: installs the first one (with its
     // observers). playerWithURL: would leave an unobserved item whose
@@ -1046,6 +1076,11 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         // Pausing YouTube's player above can make YouTube release the audio session; take it back.
         YMLibraryActivatePlaybackSession();
         [weakSelf play];
+        if (ymLibraryAutoPiPPending) {
+            ymLibraryAutoPiPPending = NO;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ [weakSelf startPictureInPicture]; });
+        }
     }];
 }
 
@@ -1969,6 +2004,9 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     self.repeatButton = [self overlayButtonWithSymbol:@"repeat"
                                                 label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_REPEAT" fallback:@"Repeat"]
                                                action:@selector(repeatTapped)];
+    UIButton *pipButton = [self overlayButtonWithSymbol:@"pip.enter"
+                                                  label:LOC(@"PLAYER_PIP")
+                                                 action:@selector(pipTapped)];
     self.menuButton = [self overlayButtonWithSymbol:@"ellipsis"
                                               label:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_MENU" fallback:@"Playback options"]
                                              action:@selector(menuTapped)];
@@ -1984,7 +2022,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     [routePicker.widthAnchor constraintEqualToConstant:38].active = YES;
     [routePicker.heightAnchor constraintEqualToConstant:38].active = YES;
     self.overlayBar = [[UIStackView alloc] initWithArrangedSubviews:@[
-        self.previousButton, self.nextButton, self.shuffleButton, self.repeatButton, routePicker, self.menuButton]];
+        self.previousButton, self.nextButton, self.shuffleButton, self.repeatButton, routePicker, pipButton, self.menuButton]];
     self.overlayBar.axis = UILayoutConstraintAxisHorizontal;
     self.overlayBar.spacing = 8;
     self.overlayBar.translatesAutoresizingMaskIntoConstraints = NO;
