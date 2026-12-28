@@ -1425,6 +1425,10 @@ static void ymHandleManualQualitySelection(id singleVideo, MLFormat *format) {
 - (void)YouModAutoCaptions {
     // Auto-apply once per video (keyed by the player item): repeated track
     // updates — or a manual "captions off" — must not be overridden.
+    // Default-off captions: do not auto-select a track on a new video.
+    // Not marked applied, so pressing CC can still apply the preferred
+    // language for this video.
+    if (INTFORVAL(CaptionTrack) == 2 && YMCaptionsSuppressedByDefault()) return;
     if (self.playerItem && self.ymAutoCaptionAppliedItem == self.playerItem) return;
     NSArray *allTracks = self.availableCaptionTracks;
     if (!allTracks || allTracks.count == 0) return;

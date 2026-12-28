@@ -333,6 +333,9 @@
 // Dual captions (DualCaptions.x): both rows drawn by our own overlay,
 // original at the bottom, translation at the top, shared style.
 #define DualCaptions @"YouModDualCaptions"
+// Captions on automatically for every new video (default off: each video
+// starts without captions, the CC button turns them on for that video)
+#define CaptionsByDefault @"YouModCaptionsByDefault"
 #define DualCaptionLangs @"YouModDualCaptionLangs"
 #define DualCaptionSize @"YouModDualCaptionSize"
 // 0 = above the native captions, 1 = top of the player, 2 = center
@@ -917,6 +920,9 @@ extern NSInteger YMDownloadButtonPosition(void);
 extern void YMPushOverlayButtonOrder(id host);
 // Dual captions in-player menu (DualCaptions.x)
 extern void YMDualCaptionsPresentMenu(YTPlayerViewController *player, UIView *sourceView);
+// YES while captions are held off for this video by the default-off
+// setting and the user has not pressed CC yet (DualCaptions.x)
+extern BOOL YMCaptionsSuppressedByDefault(void);
 
 // Page pushes and item factories (defined in YouModSettings.x)
 extern YMSettingsItem *YMToggle(NSString *title, NSString *subtitle, NSString *key);

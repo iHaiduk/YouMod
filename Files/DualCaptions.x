@@ -130,11 +130,17 @@ static NSString *YMDualTargetLang;
 static NSString *YMDualOriginalLang;
 static NSUInteger YMDualFetchGeneration;
 static NSTimeInterval YMDualLastTick;
-static BOOL YMDualSuspended;        // captions button turned both rows off
+static BOOL YMDualSuspended = YES;  // both rows off until CC / default-on
 static BOOL YMDualOwnTrackChange;   // our menu changing the native track
 static BOOL YMDualFetchInFlight;
 static NSTimeInterval YMDualLastFetchAttempt;
 static BOOL YMDualWasEnabled;
+static BOOL YMDualWasByDefault;
+static BOOL YMDualUserEnabled;      // user pressed CC / used the menu this video
+static NSString *YMDualDefaultVideoID;  // video the default state was applied to
+static NSTimeInterval YMDualVideoActivatedAt;
+static BOOL YMDualStateSeeded;
+static BOOL YMDualDefaultTrackPicked;
 
 static NSString *YMDualBaseLang(NSString *code) {
     return [[code componentsSeparatedByString:@"-"].firstObject lowercaseString] ?: @"";
@@ -282,6 +288,7 @@ static void YMDualHide(void) {
 
 static void YMDualReset(void) {
     YMDualFetchGeneration++;
+    YMDualFetchInFlight = NO;  // stale completion must not block new fetches
     YMDualCues = nil;
     YMDualOriginalCues = nil;
     YMDualVideoID = nil;
@@ -293,6 +300,61 @@ static void YMDualReset(void) {
         YMDualNativeCaptionView.alpha = 1;
         YMDualNativeHidden = NO;
     }
+}
+
+static BOOL YMDualByDefault(void) { return IS_ENABLED(CaptionsByDefault); }
+
+// Captions held off for this video by the default-off setting, waiting
+// for the user to press CC. Player.x checks this before auto-selecting
+// a preferred-language track on a new video.
+BOOL YMCaptionsSuppressedByDefault(void) {
+    return !YMDualByDefault() && YMDualSuspended && !YMDualUserEnabled;
+}
+
+static void YMDualClearNativeTrack(YTPlayerViewController *player) {
+    @try {
+        if ([player.activeVideo activeCaptionTrack]) {
+            YMDualOwnTrackChange = YES;
+            [player.activeVideo setActiveCaptionTrack:nil source:0];
+            YMDualOwnTrackChange = NO;
+        }
+    } @catch (id ex) { YMDualOwnTrackChange = NO; }
+}
+
+// Root cause of "captions on every video": the dual-captions toggle and
+// the picked languages persist, and nothing reset the shown state per
+// video — the tick fetched and drew both rows (auto-picking a native
+// track when none was active) on every new video. Apply the default
+// per video instead: off unless the setting says otherwise, CC or the
+// captions menu turns them on for this video only.
+// Seed the transition detectors with the persisted settings once, so
+// the first tick after launch does not read "dual captions were
+// already on" as "just turned on in Settings" and undo the default.
+static void YMDualSeedState(void) {
+    if (YMDualStateSeeded) return;
+    YMDualStateSeeded = YES;
+    YMDualWasEnabled = IS_ENABLED(DualCaptions);
+    YMDualWasByDefault = YMDualByDefault();
+}
+
+static void YMDualApplyDefault(YTPlayerViewController *player, NSString *videoID) {
+    YMDualSeedState();
+    YMDualDefaultVideoID = [videoID copy];
+    YMDualVideoActivatedAt = [NSDate timeIntervalSinceReferenceDate];
+    YMDualUserEnabled = NO;
+    YMDualDefaultTrackPicked = NO;
+    if (YMDualByDefault()) {
+        YMDualSuspended = NO;
+        YMDualUserEnabled = YES;
+        return;
+    }
+    YMDualSuspended = YES;
+    YMDualHide();
+    // Clear the native track too, so the CC button itself is off and
+    // the first press turns captions on (not off), and hide the native
+    // render until then.
+    YMDualClearNativeTrack(player);
+    YMDualSetNativeHidden(player, YES);
 }
 
 // Timedtext URL of the track picked as the original row.
@@ -554,7 +616,9 @@ static void YMDualEnsureLabels(UIView *playerView) {
 #pragma mark - In-player menu
 
 static void YMDualRefresh(YTPlayerViewController *player) {
+    // Menu picks are explicit: captions on for this video.
     YMDualSuspended = NO;
+    YMDualUserEnabled = YES;
     YMDualReset();
     if (IS_ENABLED(DualCaptions)) YMDualFetch(player);
 }
@@ -613,8 +677,16 @@ static void YMDualRefresh(YTPlayerViewController *player) {
 - (void)setDualEnabled:(BOOL)enabled {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setBool:enabled forKey:DualCaptions];
-    if (enabled) { YMDualOriginalOff = NO; [self ensureOriginalTrack]; }
-    YMDualRefresh(self.player);
+    if (enabled) {
+        YMDualOriginalOff = NO;
+        [self ensureOriginalTrack];
+        YMDualRefresh(self.player);
+    } else {
+        // Keep the shown state: captions that were on stay on natively,
+        // default-off captions stay off until CC.
+        YMDualHide();
+        if (!YMDualSuspended) YMDualSetNativeHidden(self.player, NO);
+    }
     [self.tableView reloadData];
 }
 
@@ -797,6 +869,8 @@ static void YMDualRefresh(YTPlayerViewController *player) {
             YMDualOwnTrackChange = YES;
             @try { [self.player.activeVideo setActiveCaptionTrack:track source:0]; } @catch (id ex) {}
             YMDualOwnTrackChange = NO;
+            if (track) { YMDualSuspended = NO; YMDualUserEnabled = YES; YMDualSetNativeHidden(self.player, NO); }
+            else if (!IS_ENABLED(DualCaptions)) { YMDualSuspended = YES; YMDualUserEnabled = NO; }
             // Same language in both rows shows the same text twice: move
             // the translation to the device language (or English).
             NSString *code = nil;
@@ -816,8 +890,9 @@ static void YMDualRefresh(YTPlayerViewController *player) {
             if (indexPath.row > 0 && self.nativeTracks.count == 0) return;
             if (indexPath.row == 0) {
                 // Not selected = no second row; original stays as picked.
+                // With dual off this is not a captions-on action.
                 [YMLanguageStore saveCodes:@[] forKey:DualCaptionLangs];
-                YMDualRefresh(self.player);
+                if (IS_ENABLED(DualCaptions)) YMDualRefresh(self.player);
                 break;
             }
             NSString *code = [self languages][indexPath.row - 1];
@@ -988,10 +1063,65 @@ static void YMDualShowRow(YMDualCaptionLabel *label, NSArray<YMDualCue *> *cues,
 }
 
 static void YMDualTick(YTPlayerViewController *player) {
+    YMDualSeedState();
+    // Backup per-video detection if didActivateVideo was missed or the
+    // video ID was not known yet at activation.
+    NSString *videoID = nil;
+    @try { videoID = [player contentVideoID] ?: [player currentVideoID]; } @catch (id ex) {}
+    if (videoID.length && ![videoID isEqualToString:YMDualDefaultVideoID]) {
+        if (YMDualUserEnabled && !YMDualDefaultVideoID) {
+            YMDualDefaultVideoID = [videoID copy];  // CC already pressed
+        } else {
+            YMDualReset();
+            YMDualApplyDefault(player, videoID);
+        }
+    }
+    BOOL byDefault = YMDualByDefault();
+    if (byDefault && !YMDualWasByDefault && YMDualSuspended) {
+        YMDualSuspended = NO;   // setting turned on in Settings
+        YMDualUserEnabled = YES;
+    }
+    YMDualWasByDefault = byDefault;
     BOOL enabledNow = IS_ENABLED(DualCaptions);
-    if (enabledNow && !YMDualWasEnabled) YMDualSuspended = NO;  // turned on in Settings
+    if (enabledNow && !YMDualWasEnabled) {  // turned on in Settings
+        YMDualSuspended = NO;
+        YMDualUserEnabled = YES;
+    }
     YMDualWasEnabled = enabledNow;
-    if (!enabledNow || YMDualSuspended) {
+    if (YMDualSuspended) {
+        YMDualHide();
+        if (YMCaptionsSuppressedByDefault()) {
+            // Neither our rows nor the native render on a new video.
+            YMDualClearNativeTrack(player);
+            YMDualSetNativeHidden(player, YES);
+        } else {
+            YMDualSetNativeHidden(player, NO);
+        }
+        return;
+    }
+    // Captions-by-default on must actually show captions even with dual
+    // off: pick a track once per video if YouTube did not restore one.
+    if (byDefault && !YMDualDefaultTrackPicked) {
+        @try {
+            if (![player.activeVideo activeCaptionTrack]) {
+                if (INTFORVAL(CaptionTrack) == 2) {
+                    YMDualOwnTrackChange = YES;
+                    [player.activeVideo YouModAutoCaptions];
+                    YMDualOwnTrackChange = NO;
+                }
+                if (![player.activeVideo activeCaptionTrack] && !IS_ENABLED(DualCaptions)) {
+                    NSArray *tracks = [player.activeVideo availableCaptionTracks];
+                    if (tracks.count) {
+                        YMDualOwnTrackChange = YES;
+                        [player.activeVideo setActiveCaptionTrack:tracks.firstObject source:0];
+                        YMDualOwnTrackChange = NO;
+                    }
+                }
+            }
+            if ([player.activeVideo activeCaptionTrack]) YMDualDefaultTrackPicked = YES;
+        } @catch (id ex) { YMDualOwnTrackChange = NO; }
+    }
+    if (!enabledNow) {  // native captions only, nothing to draw
         YMDualHide();
         YMDualSetNativeHidden(player, NO);
         return;
@@ -1097,21 +1227,59 @@ void YMDualHideCaptionRow(UILabel *label) {
 // follows it: off hides both, on brings both back in the picked languages.
 - (void)setActiveCaptionTrack:(MLInnerTubeCaptionTrack *)track source:(NSInteger)source {
     %orig;
-    if (YMDualOwnTrackChange || !IS_ENABLED(DualCaptions)) return;
+    if (YMDualOwnTrackChange) return;
+    YMDualSeedState();
     YTPlayerViewController *player = YouModCurrentPlayerViewController;
+    // Other players (Shorts, inline previews, ads) must not flip the
+    // watch player's caption state.
+    if (player && player.activeVideo && (id)self != (id)player.activeVideo) return;
     if (track == nil) {
         // CC off hides both rows but keeps cues/languages/positions, so
         // CC on restores them instantly without re-picking a language.
         YMDualSuspended = YES;
+        YMDualUserEnabled = NO;
         YMDualHide();
         if (player) YMDualSetNativeHidden(player, NO);
-    } else {
-        YMDualSuspended = NO;
-        YMDualOriginalOff = NO;
-        YMDualLastTick = 0;   // redraw on this very tick, even on pause
+        return;
+    }
+    // Default-off: a programmatic (source 0) activation right after the
+    // video starts is the app restoring its sticky CC state, not the
+    // user pressing CC — suppress it so the video starts clean and the
+    // first CC press turns captions on. Logged with the source so a
+    // device log can tell auto from user activations apart.
+    NSTimeInterval sinceActivation =
+        [NSDate timeIntervalSinceReferenceDate] - YMDualVideoActivatedAt;
+    if (YMCaptionsSuppressedByDefault() && source == 0 &&
+        (YMDualVideoActivatedAt == 0 || sinceActivation < 5)) {
+        NSLog(@"[YouMod] captions: suppressed auto track source=%ld %.1fs after activation",
+              (long)source, sinceActivation);
+        YMDualHide();
         if (player) {
+            YMDualClearNativeTrack(player);
+            YMDualSetNativeHidden(player, YES);
+        }
+        return;
+    }
+    // User turned captions on for this video: both rows, picked
+    // languages/positions/format kept.
+    NSLog(@"[YouMod] captions: enabled track source=%ld", (long)source);
+    YMDualSuspended = NO;
+    YMDualUserEnabled = YES;
+    YMDualOriginalOff = NO;
+    YMDualLastTick = 0;   // redraw on this very tick, even on pause
+    if (player) {
+        // Preferred-language pick (CaptionTrack setting) applies now
+        // that the user asked, not automatically on the new video.
+        if (INTFORVAL(CaptionTrack) == 2) {
+            YMDualOwnTrackChange = YES;
+            @try { [player.activeVideo YouModAutoCaptions]; } @catch (id ex) {}
+            YMDualOwnTrackChange = NO;
+        }
+        if (IS_ENABLED(DualCaptions)) {
             YMDualFetch(player);
             YMDualTick(player);
+        } else {
+            YMDualSetNativeHidden(player, NO);
         }
     }
 }
@@ -1121,9 +1289,22 @@ void YMDualHideCaptionRow(UILabel *label) {
 
 - (void)playbackController:(id)controller didActivateVideo:(id)video withPlaybackData:(id)data {
     %orig;
+    NSString *videoID = nil;
+    @try { videoID = [self contentVideoID] ?: [self currentVideoID]; } @catch (id ex) {}
+    // Reactivation of the same video (reload, PiP return) keeps the
+    // user's CC choice for this video.
+    if (videoID.length && [videoID isEqualToString:YMDualDefaultVideoID] && YMDualUserEnabled) {
+        if (IS_ENABLED(DualCaptions)) YMDualFetch(self);
+        return;
+    }
     YMDualReset();
-    YMDualSetNativeHidden(self, NO);
-    if (IS_ENABLED(DualCaptions)) YMDualFetch(self);
+    // Every new video starts from the default: no captions (both rows
+    // and the native render hidden, CC off) unless the setting is on.
+    YMDualApplyDefault(self, videoID);
+    if (!YMDualSuspended) {
+        YMDualSetNativeHidden(self, NO);
+        if (IS_ENABLED(DualCaptions)) YMDualFetch(self);
+    }
 }
 
 - (void)singleVideo:(id)video currentVideoTimeDidChange:(id)time {

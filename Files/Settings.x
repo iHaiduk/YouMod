@@ -316,6 +316,7 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
             YMTextSegment(YMLOC(@"CAPTION_TRACK"), CaptionTrack, (@[YMLOC(@"DEFAULT"), YMLOC(@"DISABLED"), YMLOC(@"SELECT_MANUALLY")]), 0),
             [YMLanguagePickerRow(YMLOC(@"CAPTION_TRACK_SELECT"), YMLOC(@"CAPTION_TRACK_SELECT_DESC"), CaptionTrackLangs) visibleWhenKey:CaptionTrack equals:2],
             [YMToggle(YMLOC(@"DISABLES_CAPTION_TRACK"), YMLOC(@"DISABLES_CAPTION_TRACK_DESC"), DisablesCaptionTrack) visibleWhenKey:CaptionTrack equals:2],
+            YMToggle(YMLOC(@"CAPTIONS_BY_DEFAULT"), YMLOC(@"CAPTIONS_BY_DEFAULT_DESC"), CaptionsByDefault),
             YMToggle(YMLOC(@"DUAL_CAPTIONS"), YMLOC(@"DUAL_CAPTIONS_DESC"), DualCaptions),
             [YMTextSegment(YMLOC(@"DUAL_CAPTIONS_POSITION"), DualCaptionPosition, (@[YMLOC(@"DUAL_CAPTIONS_ABOVE"), YMLOC(@"DUAL_CAPTIONS_TOP"), YMLOC(@"DUAL_CAPTIONS_CENTER")]), 1) visibleWhenBoolKey:DualCaptions],
             [YMTextSegment(YMLOC(@"DUAL_CAPTIONS_BACKGROUND"), DualCaptionBackground, (@[YMLOC(@"DUAL_CAPTIONS_BG_NONE"), YMLOC(@"DUAL_CAPTIONS_BG_TRANSLUCENT"), YMLOC(@"DUAL_CAPTIONS_BG_DARK")]), 1) visibleWhenBoolKey:DualCaptions],

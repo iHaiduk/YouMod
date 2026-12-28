@@ -974,6 +974,8 @@
 "DUAL_CAPTIONS" = "Dual captions (translated)";
 "SECOND_CAPTIONS" = "Second captions";
 "DUAL_CAPTIONS_DESC" = "Draws both caption rows in our overlay: original at the bottom, translation at the top, same style, each row draggable. Regular videos only.";
+"CAPTIONS_BY_DEFAULT" = "Captions by default";
+"CAPTIONS_BY_DEFAULT_DESC" = "On: captions show on every new video. Off (default): every video starts without captions, press the CC button to turn them on for that video.";
 "DUAL_CAPTIONS_LANG" = "Translation language";
 "DUAL_CAPTIONS_LANG_DESC" = "Language of the second caption row. Empty uses your device language.";
 "DUAL_CAPTIONS_POSITION" = "Second row position";
