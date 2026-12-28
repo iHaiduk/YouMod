@@ -1,5 +1,6 @@
 #import "Headers.h"
 #import <MediaPlayer/MediaPlayer.h>
+#import <AVFoundation/AVFoundation.h>
 #import <dlfcn.h>
 #import <objc/message.h>
 
@@ -71,6 +72,8 @@ enum {
 @property (nonatomic, strong) NSDate *loadStartedAt;
 @property (nonatomic, assign) BOOL hasPlayed;
 @property (nonatomic, assign) BOOL tornDown;
+- (NSTimeInterval)currentTime;
+- (void)seekTo:(NSTimeInterval)seconds;
 @end
 
 static __weak YMVLCPlayerViewController *gYMVLCActivePlayer = nil;
@@ -392,7 +395,6 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     if (self.tornDown) return;
     self.tornDown = YES;
     if (gYMVLCActivePlayer == self) gYMVLCActivePlayer = nil;
-    MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
     for (NSArray *entry in self.remoteTargets)
         [entry[0] removeTarget:entry[1]];
     self.remoteTargets = nil;
