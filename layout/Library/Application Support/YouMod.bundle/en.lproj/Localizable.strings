@@ -1064,3 +1064,9 @@
 "LIBRARY_PLAYER_DUAL_CAPTIONS" = "Dual captions";
 "BOOKMARK_OPEN" = "Open";
 "BOOKMARK_SAVED_HINT" = "Find it anytime: profile, bookmark icon next to your name, or the player gear menu.";
+"VLC_LANGUAGES" = "Captions and audio language";
+"VLC_ORIGINAL_ROW" = "Original captions";
+"VLC_TRANSLATION_ROW" = "Second captions";
+"VLC_AUDIO_TRACK" = "Audio";
+"VLC_NO_TRACKS" = "No caption or audio tracks in this file";
+"VLC_SUBTITLE_TRACK" = "Subtitles";

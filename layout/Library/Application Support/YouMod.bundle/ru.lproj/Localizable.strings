@@ -1062,3 +1062,9 @@
 "LIBRARY_PLAYER_DUAL_CAPTIONS" = "Двойные субтитры";
 "BOOKMARK_OPEN" = "Открыть";
 "BOOKMARK_SAVED_HINT" = "Найти можно в любой момент: профиль, иконка закладки справа от имени, или меню шестерёнки плеера.";
+"VLC_LANGUAGES" = "Субтитры и язык звука";
+"VLC_ORIGINAL_ROW" = "Родные субтитры";
+"VLC_TRANSLATION_ROW" = "Вторые субтитры";
+"VLC_AUDIO_TRACK" = "Звук";
+"VLC_NO_TRACKS" = "В этом файле нет дорожек субтитров или звука";
+"VLC_SUBTITLE_TRACK" = "Субтитры";

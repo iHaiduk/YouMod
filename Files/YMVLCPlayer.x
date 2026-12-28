@@ -46,13 +46,31 @@ enum {
     YMVLCStateEnded, YMVLCStateError, YMVLCStatePlaying, YMVLCStatePaused
 };
 
+@interface YMVLCControlsView : UIView
+@end
+
+@implementation YMVLCControlsView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.05 || !self.userInteractionEnabled) return nil;
+    for (UIView *subview in self.subviews.reverseObjectEnumerator) {
+        if (![subview isKindOfClass:[UIControl class]]) continue;
+        CGPoint local = [self convertPoint:point toView:subview];
+        UIView *hit = [subview hitTest:local withEvent:event];
+        if (hit) return hit;
+    }
+    return nil; // empty area: tap catcher below toggles the controls
+}
+@end
+
 @interface YMVLCPlayerViewController : UIViewController <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) NSArray<YMLibraryRow *> *queue;
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, copy) void (^failureHandler)(YMLibraryRow *row);
 @property (nonatomic, strong) id player; // VLCMediaPlayer
 @property (nonatomic, strong) UIView *videoView;
+@property (nonatomic, strong) UIView *tapCatcherView;
 @property (nonatomic, strong) UIView *controlsView;
+@property (nonatomic, strong) UIButton *captionsButton;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *timeLabel;
 @property (nonatomic, strong) UISlider *seekSlider;
@@ -62,6 +80,10 @@ enum {
 @property (nonatomic, strong) UILabel *translationCaptionLabel;
 @property (nonatomic, strong) NSArray *originalCues;
 @property (nonatomic, strong) NSArray *translationCues;
+@property (nonatomic, strong) NSArray<NSDictionary *> *sidecarTracks;
+@property (nonatomic, assign) BOOL captionsEnabled;
+@property (nonatomic, assign) BOOL captionsSeeded;
+@property (nonatomic, assign) NSUInteger captionSelectionGeneration;
 @property (nonatomic, strong) NSTimer *tickTimer;
 @property (nonatomic, strong) NSTimer *hideTimer;
 @property (nonatomic, assign) float rate;
@@ -106,11 +128,20 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self.view addSubview:self.translationCaptionLabel];
     YMDualApplyCaptionStyleToLabels(@[self.originalCaptionLabel, self.translationCaptionLabel]);
 
-    [self buildControls];
+    // The tap catcher sits above the VLC drawable (libVLC inserts its own
+    // video subview, which swallowed taps aimed at self.view once the
+    // controls hid, leaving no way back) and below the controls, whose
+    // empty areas pass touches through to it. It is never hidden.
+    self.tapCatcherView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.tapCatcherView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.tapCatcherView.backgroundColor = UIColor.clearColor;
+    [self.view addSubview:self.tapCatcherView];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleControls)];
     tap.delegate = self;
     tap.cancelsTouchesInView = NO;
-    [self.view addGestureRecognizer:tap];
+    [self.tapCatcherView addGestureRecognizer:tap];
+
+    [self buildControls];
     self.originalCaptionLabel.userInteractionEnabled = NO;
     self.translationCaptionLabel.userInteractionEnabled = NO;
     gYMVLCActivePlayer = self;
@@ -131,7 +162,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 }
 
 - (void)buildControls {
-    self.controlsView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.controlsView = [[YMVLCControlsView alloc] initWithFrame:self.view.bounds];
     self.controlsView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.controlsView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.25];
     [self.view addSubview:self.controlsView];
@@ -140,7 +171,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     close.frame = CGRectMake(16, 48, 44, 44);
     [self.controlsView addSubview:close];
 
-    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 84, 44)];
+    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 188, 44)];
     self.titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     self.titleLabel.textColor = UIColor.whiteColor;
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
@@ -148,6 +179,16 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self.controlsView addSubview:self.titleLabel];
 
     CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    self.captionsButton = [self controlButton:@"captions.bubble" action:@selector(captionsTapped)];
+    self.captionsButton.frame = CGRectMake(w - 112, 48, 44, 44);
+    self.captionsButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    self.captionsButton.accessibilityLabel = LOC(@"CAPTION_BUTTON");
+    [self.controlsView addSubview:self.captionsButton];
+    UIButton *language = [self controlButton:@"globe" action:@selector(languageTapped)];
+    language.frame = CGRectMake(w - 60, 48, 44, 44);
+    language.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    language.accessibilityLabel = LOC(@"VLC_LANGUAGES");
+    [self.controlsView addSubview:language];
     UIButton *prev = [self controlButton:@"backward.end.fill" action:@selector(previousTapped)];
     prev.frame = CGRectMake(w / 2 - 110, h / 2 - 28, 56, 56);
     prev.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
@@ -196,6 +237,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    [self bringOverlayToFront];
     YMDualLayoutCaptionLabel(self.originalCaptionLabel, YES, self.view);
     YMDualLayoutCaptionLabel(self.translationCaptionLabel, NO, self.view);
 }
@@ -215,6 +257,11 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     YMLibraryRow *row = self.currentRow;
     if (!row) { [self closeTapped]; return; }
     self.titleLabel.text = row.title;
+    if (!self.captionsSeeded) {
+        self.captionsSeeded = YES;
+        self.captionsEnabled = IS_ENABLED(CaptionsByDefault);
+    }
+    [self updateCaptionsButton];
     self.resumeApplied = NO;
     self.hasPlayed = NO;
     self.loadStartedAt = [NSDate date];
@@ -293,8 +340,14 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
         [self formatTime:time], [self formatTime:duration]];
     [self.playButton setImage:[UIImage systemImageNamed:[self isPlaying] ? @"pause.fill" : @"play.fill"]
                      forState:UIControlStateNormal];
-    YMDualShowCaptionRow(self.originalCaptionLabel, self.originalCues, time);
-    YMDualShowCaptionRow(self.translationCaptionLabel, self.translationCues, time);
+    if (self.view.subviews.lastObject != self.controlsView) [self bringOverlayToFront];
+    if (self.captionsEnabled) {
+        YMDualShowCaptionRow(self.originalCaptionLabel, self.originalCues, time);
+        YMDualShowCaptionRow(self.translationCaptionLabel, self.translationCues, time);
+    } else {
+        YMDualHideCaptionRow(self.originalCaptionLabel);
+        YMDualHideCaptionRow(self.translationCaptionLabel);
+    }
     if ([self isPlaying] && time - self.lastSavedPosition >= 5) {
         self.lastSavedPosition = time;
         [self savePosition];
@@ -324,6 +377,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 #pragma mark - Controls
 
 - (void)pokeControls {
+    [self.controlsView.layer removeAllAnimations];
     self.controlsView.hidden = NO;
     self.controlsView.alpha = 1;
     [self.hideTimer invalidate];
@@ -332,7 +386,9 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || ![strongSelf isPlaying]) return;
         [UIView animateWithDuration:0.35 animations:^{ strongSelf.controlsView.alpha = 0; }
-                         completion:^(__unused BOOL finished) { strongSelf.controlsView.hidden = YES; }];
+                         completion:^(__unused BOOL finished) {
+                             if (strongSelf.controlsView.alpha == 0) strongSelf.controlsView.hidden = YES;
+                         }];
     }];
 }
 
@@ -358,11 +414,13 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 }
 
 - (void)previousTapped {
+    [self pokeControls];
     if ([self currentTime] > 3 || self.index == 0) [self seekTo:0];
     else { [self savePosition]; self.index--; [self loadCurrentRow]; }
 }
 
 - (void)nextTapped {
+    [self pokeControls];
     if (self.index + 1 < (NSInteger)self.queue.count) {
         [self savePosition];
         self.index++;
@@ -382,6 +440,150 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 - (void)scrubEnded {
     self.scrubbing = NO;
     [self seekTo:self.seekSlider.value * [self duration]];
+    [self pokeControls];
+}
+
+- (void)bringOverlayToFront {
+    if (!self.tapCatcherView || !self.controlsView) return;
+    [self.view bringSubviewToFront:self.tapCatcherView];
+    if (self.originalCaptionLabel) [self.view bringSubviewToFront:self.originalCaptionLabel];
+    if (self.translationCaptionLabel) [self.view bringSubviewToFront:self.translationCaptionLabel];
+    [self.view bringSubviewToFront:self.controlsView];
+}
+
+- (void)updateCaptionsButton {
+    [self.captionsButton setImage:[UIImage systemImageNamed:
+        self.captionsEnabled ? @"captions.bubble.fill" : @"captions.bubble"]
+                         forState:UIControlStateNormal];
+    self.captionsButton.tintColor = self.captionsEnabled
+        ? [YMHelpers accentColor] : UIColor.whiteColor;
+}
+
+- (void)captionsTapped {
+    self.captionsEnabled = !self.captionsEnabled;
+    [self updateCaptionsButton];
+    if (!self.captionsEnabled) {
+        YMDualHideCaptionRow(self.originalCaptionLabel);
+        YMDualHideCaptionRow(self.translationCaptionLabel);
+        ((void (*)(id, SEL, int))objc_msgSend)(self.player, @selector(setCurrentVideoSubTitleIndex:), -1);
+    } else if (self.sidecarTracks.count == 0) {
+        // No sidecars: fall back to the muxed subtitle track, if any.
+        [self enableMuxedSubtitles];
+    } else {
+        [self disableMuxedSubtitles];
+    }
+    [self pokeControls];
+}
+
+- (NSArray *)trackArrayForSelector:(SEL)selector {
+    if (![self.player respondsToSelector:selector]) return @[];
+    id values = ((id (*)(id, SEL))objc_msgSend)(self.player, selector);
+    return [values isKindOfClass:[NSArray class]] ? values : @[];
+}
+
+// VLCKit setters take libVLC ES track IDs, not positions in the names
+// arrays; the parallel *Indexes arrays carry the IDs (first is -1,
+// Disable).
+- (int)firstSubtitleTrackID {
+    for (NSNumber *trackID in [self trackArrayForSelector:@selector(videoSubTitlesIndexes)])
+        if (trackID.intValue != -1) return trackID.intValue;
+    return -1;
+}
+
+- (void)enableMuxedSubtitles {
+    ((void (*)(id, SEL, int))objc_msgSend)(self.player,
+        @selector(setCurrentVideoSubTitleIndex:), [self firstSubtitleTrackID]);
+}
+
+- (void)languageTapped {
+    [self pokeControls];
+    [self.hideTimer invalidate]; // controls stay under the open menu
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LOC(@"VLC_LANGUAGES") message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *track in self.sidecarTracks) {
+        NSString *lang = track[@"name"].length ? track[@"name"] : track[@"lang"];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"%@: %@",
+                LOC(@"VLC_ORIGINAL_ROW"), lang]
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+                        [weakSelf selectSidecarTrack:track original:YES];
+                    }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"%@: %@",
+                LOC(@"VLC_TRANSLATION_ROW"), lang]
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+                        [weakSelf selectSidecarTrack:track original:NO];
+                    }]];
+    }
+    NSArray<NSString *> *subtitleNames = [self trackArrayForSelector:@selector(videoSubTitlesNames)];
+    NSArray<NSNumber *> *subtitleIDs = [self trackArrayForSelector:@selector(videoSubTitlesIndexes)];
+    [subtitleNames enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, __unused BOOL *stop) {
+        int trackID = i < subtitleIDs.count ? subtitleIDs[i].intValue : -1;
+        if (trackID == -1) return; // Disable entry; CC button covers it
+        [alert addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"%@: %@",
+                LOC(@"VLC_SUBTITLE_TRACK"), name]
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+                        __strong typeof(weakSelf) strongSelf = weakSelf;
+                        if (!strongSelf) return;
+                        strongSelf.captionsEnabled = YES;
+                        strongSelf.originalCues = nil;
+                        strongSelf.translationCues = nil;
+                        [strongSelf updateCaptionsButton];
+                        ((void (*)(id, SEL, int))objc_msgSend)(strongSelf.player,
+                            @selector(setCurrentVideoSubTitleIndex:), trackID);
+                        [strongSelf pokeControls];
+                    }]];
+    }];
+    NSArray<NSString *> *audioNames = [self trackArrayForSelector:@selector(audioTrackNames)];
+    NSArray<NSNumber *> *audioIDs = [self trackArrayForSelector:@selector(audioTrackIndexes)];
+    [audioNames enumerateObjectsUsingBlock:^(NSString *name, NSUInteger i, __unused BOOL *stop) {
+        int trackID = i < audioIDs.count ? audioIDs[i].intValue : -1;
+        [alert addAction:[UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:@"%@: %@",
+                LOC(@"VLC_AUDIO_TRACK"), name]
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+                        __strong typeof(weakSelf) strongSelf = weakSelf;
+                        if (!strongSelf) return;
+                        ((void (*)(id, SEL, int))objc_msgSend)(strongSelf.player,
+                            @selector(setCurrentAudioTrackIndex:), trackID);
+                        [strongSelf pokeControls];
+                    }]];
+    }];
+    if (alert.actions.count == 0)
+        alert.message = LOC(@"VLC_NO_TRACKS");
+    [alert addAction:[UIAlertAction actionWithTitle:LOC(@"CANCEL")
+        style:UIAlertActionStyleCancel
+        handler:^(__unused UIAlertAction *action) { [weakSelf pokeControls]; }]];
+    alert.popoverPresentationController.sourceView = self.controlsView;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(self.view.bounds.size.width - 60, 48, 44, 44);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)selectSidecarTrack:(NSDictionary *)track original:(BOOL)original {
+    self.captionsEnabled = YES;
+    [self updateCaptionsButton];
+    [self disableMuxedSubtitles];
+    YMLibraryRow *row = self.currentRow;
+    NSUInteger generation = ++self.captionSelectionGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *cues = YMDualCuesFromVTTData([NSData dataWithContentsOfFile:track[@"path"]]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.currentRow != row ||
+                strongSelf.captionSelectionGeneration != generation) return;
+            if (original) strongSelf.originalCues = cues;
+            else strongSelf.translationCues = cues;
+        });
+    });
     [self pokeControls];
 }
 
@@ -410,11 +612,13 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 - (void)loadSidecarCaptionsForRow:(YMLibraryRow *)row {
     self.originalCues = nil;
     self.translationCues = nil;
+    self.sidecarTracks = @[];
     YMDualHideCaptionRow(self.originalCaptionLabel);
     YMDualHideCaptionRow(self.translationCaptionLabel);
     if (row.isAudio) return;
     NSArray<NSDictionary *> *tracks =
         YMSidecarCaptionTracksForVideoURL([NSURL fileURLWithPath:row.path]);
+    self.sidecarTracks = tracks;
     if (tracks.count == 0) return;
     // Sidecars exist: VLC must not also render the muxed track under our
     // rows. Re-applied on Playing (libVLC resets SPU on new media).
@@ -453,8 +657,10 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 }
 
 - (void)disableMuxedSubtitles {
-    if (self.originalCues || self.translationCues)
+    if (self.sidecarTracks.count > 0 || !self.captionsEnabled)
         ((void (*)(id, SEL, int))objc_msgSend)(self.player, @selector(setCurrentVideoSubTitleIndex:), -1);
+    else
+        [self enableMuxedSubtitles];
 }
 
 #pragma mark - Lock screen
