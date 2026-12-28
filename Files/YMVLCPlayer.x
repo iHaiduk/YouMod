@@ -97,6 +97,11 @@ enum {
 @property (nonatomic, assign) BOOL hasPlayed;
 @property (nonatomic, assign) BOOL tornDown;
 @property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, strong) AVRoutePickerView *routePickerView;
+@property (nonatomic, strong) UIButton *languageButton;
+@property (nonatomic, strong) UIButton *previousButton;
+@property (nonatomic, strong) UIButton *nextButton;
 @property (nonatomic, strong) UIButton *unlockButton;
 @property (nonatomic, assign) BOOL controlsLocked;
 @property (nonatomic, assign) NSInteger aspectMode; // 0 fit, 1 fill/crop, 2 stretch
@@ -191,22 +196,19 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     self.controlsView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.25];
     [self.view addSubview:self.controlsView];
 
-    UIButton *close = [self controlButton:@"xmark" action:@selector(closeTapped)];
-    close.frame = CGRectMake(16, 48, 44, 44);
-    [self.controlsView addSubview:close];
+    self.closeButton = [self controlButton:@"xmark" action:@selector(closeTapped)];
+    [self.controlsView addSubview:self.closeButton];
 
-    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 292, 44)];
-    self.titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.titleLabel.textColor = UIColor.whiteColor;
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     self.titleLabel.numberOfLines = 2;
     [self.controlsView addSubview:self.titleLabel];
 
-    CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
     // AirPlay route picker: libVLC renders video itself, so AirPlay
     // carries audio only here (note in the ... menu); no fake video claim.
-    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] initWithFrame:CGRectMake(w - 216, 48, 44, 44)];
-    routePicker.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] initWithFrame:CGRectZero];
+    self.routePickerView = routePicker;
     routePicker.tintColor = UIColor.whiteColor;
     routePicker.activeTintColor = [YMHelpers accentColor];
     routePicker.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.45];
@@ -214,18 +216,12 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     routePicker.accessibilityLabel = LOC(@"PLAYER_AIRPLAY");
     [self.controlsView addSubview:routePicker];
     self.captionsButton = [self controlButton:@"captions.bubble" action:@selector(captionsTapped)];
-    self.captionsButton.frame = CGRectMake(w - 164, 48, 44, 44);
-    self.captionsButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.captionsButton.accessibilityLabel = LOC(@"CAPTION_BUTTON");
     [self.controlsView addSubview:self.captionsButton];
-    UIButton *language = [self controlButton:@"globe" action:@selector(languageTapped)];
-    language.frame = CGRectMake(w - 112, 48, 44, 44);
-    language.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    language.accessibilityLabel = LOC(@"VLC_LANGUAGES");
-    [self.controlsView addSubview:language];
+    self.languageButton = [self controlButton:@"globe" action:@selector(languageTapped)];
+    self.languageButton.accessibilityLabel = LOC(@"VLC_LANGUAGES");
+    [self.controlsView addSubview:self.languageButton];
     self.moreButton = [self controlButton:@"ellipsis" action:@selector(moreTapped)];
-    self.moreButton.frame = CGRectMake(w - 60, 48, 44, 44);
-    self.moreButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.moreButton.showsMenuAsPrimaryAction = YES;
     self.moreButton.accessibilityLabel = LOC(@"LIBRARY_PLAYER_MENU");
     [self.controlsView addSubview:self.moreButton];
@@ -233,40 +229,27 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     // Unlock affordance while controls are locked: small, bottom-right,
     // outside controlsView so auto-hide never takes it away.
     self.unlockButton = [self controlButton:@"lock.fill" action:@selector(unlockTapped)];
-    self.unlockButton.frame = CGRectMake(w - 60, h - 108, 44, 44);
-    self.unlockButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     self.unlockButton.accessibilityLabel = LOC(@"PLAYER_UNLOCK_CONTROLS");
     self.unlockButton.hidden = YES;
     [self.view addSubview:self.unlockButton];
-    UIButton *prev = [self controlButton:@"backward.end.fill" action:@selector(previousTapped)];
-    prev.frame = CGRectMake(w / 2 - 110, h / 2 - 28, 56, 56);
-    prev.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
-        UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [self.controlsView addSubview:prev];
+    self.previousButton = [self controlButton:@"backward.end.fill" action:@selector(previousTapped)];
+    [self.controlsView addSubview:self.previousButton];
     self.playButton = [self controlButton:@"pause.fill" action:@selector(playPauseTapped)];
-    self.playButton.frame = CGRectMake(w / 2 - 28, h / 2 - 28, 56, 56);
-    self.playButton.autoresizingMask = prev.autoresizingMask;
     [self.controlsView addSubview:self.playButton];
-    UIButton *next = [self controlButton:@"forward.end.fill" action:@selector(nextTapped)];
-    next.frame = CGRectMake(w / 2 + 54, h / 2 - 28, 56, 56);
-    next.autoresizingMask = prev.autoresizingMask;
-    [self.controlsView addSubview:next];
+    self.nextButton = [self controlButton:@"forward.end.fill" action:@selector(nextTapped)];
+    [self.controlsView addSubview:self.nextButton];
 
-    self.seekSlider = [[UISlider alloc] initWithFrame:CGRectMake(16, h - 84, w - 32, 32)];
-    self.seekSlider.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    self.seekSlider = [[UISlider alloc] initWithFrame:CGRectZero];
     [self.seekSlider addTarget:self action:@selector(scrubBegan) forControlEvents:UIControlEventTouchDown];
     [self.seekSlider addTarget:self action:@selector(scrubEnded) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [self.controlsView addSubview:self.seekSlider];
 
-    self.timeLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, h - 48, w - 140, 28)];
-    self.timeLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    self.timeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.timeLabel.textColor = UIColor.whiteColor;
     self.timeLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
     [self.controlsView addSubview:self.timeLabel];
 
     self.speedButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.speedButton.frame = CGRectMake(w - 108, h - 52, 92, 36);
-    self.speedButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     [self.speedButton setTitle:@"1×" forState:UIControlStateNormal];
     [self.speedButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     self.speedButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
@@ -284,8 +267,37 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     return button;
 }
 
+// All control frames derive from the safe area on every layout pass, so
+// the top row stays below the notch/Dynamic Island in portrait and the
+// bottom row above the home indicator, in both orientations. Hardcoded
+// y=48 put the row inside/behind the notch, visible but unreachable.
+- (void)layoutControls {
+    if (!self.controlsView) return;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    CGFloat top = safe.top + 8;
+    CGFloat left = safe.left + 16;
+    CGFloat right = w - safe.right - 16;
+    CGFloat bottom = h - safe.bottom;
+    self.closeButton.frame = CGRectMake(left, top, 44, 44);
+    self.moreButton.frame = CGRectMake(right - 44, top, 44, 44);
+    self.languageButton.frame = CGRectMake(right - 96, top, 44, 44);
+    self.captionsButton.frame = CGRectMake(right - 148, top, 44, 44);
+    self.routePickerView.frame = CGRectMake(right - 200, top, 44, 44);
+    CGFloat titleX = left + 52;
+    self.titleLabel.frame = CGRectMake(titleX, top, MAX(right - 208 - titleX, 0), 44);
+    self.previousButton.frame = CGRectMake(w / 2 - 110, h / 2 - 28, 56, 56);
+    self.playButton.frame = CGRectMake(w / 2 - 28, h / 2 - 28, 56, 56);
+    self.nextButton.frame = CGRectMake(w / 2 + 54, h / 2 - 28, 56, 56);
+    self.seekSlider.frame = CGRectMake(left, bottom - 84, MAX(right - left, 0), 32);
+    self.timeLabel.frame = CGRectMake(left, bottom - 48, MAX(right - left - 108, 0), 28);
+    self.speedButton.frame = CGRectMake(right - 92, bottom - 52, 92, 36);
+    self.unlockButton.frame = CGRectMake(right - 44, bottom - 108, 44, 44);
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    [self layoutControls];
     [self bringOverlayToFront];
     if (self.aspectMode != 0) [self applyAspectMode];
     YMDualLayoutCaptionLabel(self.originalCaptionLabel, YES, self.view);
@@ -657,7 +669,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
         handler:^(__unused UIAlertAction *action) { [weakSelf pokeControls]; }]];
     alert.popoverPresentationController.sourceView = self.controlsView;
     alert.popoverPresentationController.sourceRect =
-        CGRectMake(self.view.bounds.size.width - 60, 48, 44, 44);
+        self.languageButton.frame;
     [self presentViewController:alert animated:YES completion:nil];
 }
 

@@ -2048,9 +2048,17 @@ static NSString * const kYMProbeCacheDefaultsKey = @"YouModAVPlayerProbeCacheV1"
     self.overlayBar.spacing = 8;
     self.overlayBar.translatesAutoresizingMaskIntoConstraints = NO;
     [overlay addSubview:self.overlayBar];
+    // Anchor to the player view's safe area, not contentOverlayView's:
+    // the overlay's own safe area is unreliable in portrait and the row
+    // (shuffle/share/PiP/...) slid up behind the notch, unreachable.
+    UILayoutGuide *playerSafe = self.playerVC.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.overlayBar.topAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.topAnchor constant:8],
-        [self.overlayBar.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        // Below the native top bar (close/PiP/AirPlay live at safe.top and
+        // contentOverlayView sits under playback controls, so a row at
+        // safe.top+8 would be covered and lose taps to the native buttons).
+        [self.overlayBar.topAnchor constraintEqualToAnchor:playerSafe.topAnchor constant:56],
+        [self.overlayBar.trailingAnchor constraintEqualToAnchor:playerSafe.trailingAnchor constant:-12],
+        [self.overlayBar.leadingAnchor constraintGreaterThanOrEqualToAnchor:playerSafe.leadingAnchor constant:12],
     ]];
 
     // Probe spinner pill, centered (bounded by the probe timeout).
@@ -2104,8 +2112,8 @@ static NSString * const kYMProbeCacheDefaultsKey = @"YouModAVPlayerProbeCacheV1"
         [self.audioArtworkView.widthAnchor constraintEqualToConstant:220],
         [self.audioArtworkView.heightAnchor constraintEqualToConstant:220],
         [self.audioTitleLabel.topAnchor constraintEqualToAnchor:self.audioArtworkView.bottomAnchor constant:16],
-        [self.audioTitleLabel.leadingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.leadingAnchor constant:24],
-        [self.audioTitleLabel.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-24],
+        [self.audioTitleLabel.leadingAnchor constraintEqualToAnchor:self.playerVC.view.safeAreaLayoutGuide.leadingAnchor constant:24],
+        [self.audioTitleLabel.trailingAnchor constraintEqualToAnchor:self.playerVC.view.safeAreaLayoutGuide.trailingAnchor constant:-24],
     ]];
     self.unlockButton = [self overlayButtonWithSymbol:@"lock.fill"
                                                 label:LOC(@"PLAYER_UNLOCK_CONTROLS")
@@ -2114,8 +2122,8 @@ static NSString * const kYMProbeCacheDefaultsKey = @"YouModAVPlayerProbeCacheV1"
     self.unlockButton.translatesAutoresizingMaskIntoConstraints = NO;
     [overlay addSubview:self.unlockButton];
     [NSLayoutConstraint activateConstraints:@[
-        [self.unlockButton.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-12],
-        [self.unlockButton.bottomAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.bottomAnchor constant:-72],
+        [self.unlockButton.trailingAnchor constraintEqualToAnchor:self.playerVC.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [self.unlockButton.bottomAnchor constraintEqualToAnchor:self.playerVC.view.safeAreaLayoutGuide.bottomAnchor constant:-72],
     ]];
     // A tap anywhere on the video brings the overlay bar back from its
     // fade. Pure observer: never cancels touches and recognizes alongside
