@@ -111,7 +111,7 @@ static __weak YMVLCPlayerViewController *gYMVLCActivePlayer = nil;
 BOOL YMVLCPlayerRemoteActive(void) { return gYMVLCActivePlayer != nil; }
 BOOL YMVLCPlayerIsPlaying(void) {
     YMVLCPlayerViewController *vc = gYMVLCActivePlayer;
-    return vc && [vc isPlaying];
+    return vc && ([vc isPlaying] || vc.wasPlayingBeforeBackground);
 }
 extern void YouModLibraryRequestAutoPiPOnNextStart(void);
 BOOL YMVLCSeekByInterval(CGFloat delta) {
@@ -231,6 +231,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self.controlsView addSubview:pipButton];
     self.moreButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.moreButton.showsMenuAsPrimaryAction = YES;
+    self.moreButton.accessibilityLabel = LOC(@"LIBRARY_PLAYER_MENU");
     [self.controlsView addSubview:self.moreButton];
     [self rebuildMoreMenu];
     // Unlock affordance while controls are locked: small, bottom-right,
@@ -375,6 +376,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
         self.hasPlayed = YES;
         [self disableMuxedSubtitles];
         [self applyRate];
+        [self applyAspectMode];
     }
 }
 
@@ -437,6 +439,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 #pragma mark - Controls
 
 - (void)pokeControls {
+    if (self.controlsLocked) return;
     [self.controlsView.layer removeAllAnimations];
     self.controlsView.hidden = NO;
     self.controlsView.alpha = 1;
@@ -444,7 +447,8 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     __weak typeof(self) weakSelf = self;
     self.hideTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(__unused NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || ![strongSelf isPlaying]) return;
+        if (!strongSelf || ![strongSelf isPlaying] || strongSelf.controlsLocked) return;
+        if (strongSelf.presentedViewController) { [strongSelf pokeControls]; return; }
         [UIView animateWithDuration:0.35 animations:^{ strongSelf.controlsView.alpha = 0; }
                          completion:^(__unused BOOL finished) {
                              if (strongSelf.controlsView.alpha == 0) strongSelf.controlsView.hidden = YES;
@@ -467,6 +471,9 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
         [self savePosition];
         [self pokeControls];
     } else {
+        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+                                                mode:AVAudioSessionModeMoviePlayback options:0 error:nil];
+        [[AVAudioSession sharedInstance] setActive:YES error:nil];
         ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(play));
         [self applyRate];
         [self pokeControls];
@@ -494,6 +501,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     NSUInteger i = [rates indexOfObject:@(self.rate)];
     self.rate = rates[(i == NSNotFound ? 2 : i + 1) % rates.count].floatValue;
     [self applyRate];
+    [self rebuildMoreMenu];
     [self pokeControls];
 }
 
@@ -659,12 +667,13 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 - (void)applyAspectMode {
     if (!self.player) return;
     NSString *ratio = [self screenRatioString];
-    id aspect = self.aspectMode == 2 ? ratio : nil;
-    id crop = self.aspectMode == 1 ? ratio : nil;
+    // VLCKit declares these as char*, not NSString*.
+    const char *aspect = self.aspectMode == 2 ? ratio.UTF8String : NULL;
+    const char *crop = self.aspectMode == 1 ? ratio.UTF8String : NULL;
     if ([self.player respondsToSelector:@selector(setVideoAspectRatio:)])
-        ((void (*)(id, SEL, id))objc_msgSend)(self.player, @selector(setVideoAspectRatio:), aspect);
+        ((void (*)(id, SEL, const char *))objc_msgSend)(self.player, @selector(setVideoAspectRatio:), aspect);
     if ([self.player respondsToSelector:@selector(setVideoCropGeometry:)])
-        ((void (*)(id, SEL, id))objc_msgSend)(self.player, @selector(setVideoCropGeometry:), crop);
+        ((void (*)(id, SEL, const char *))objc_msgSend)(self.player, @selector(setVideoCropGeometry:), crop);
 }
 
 - (void)setSleepMinutes:(NSInteger)minutes {
@@ -800,8 +809,14 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.tornDown || !strongSelf.wasPlayingBeforeBackground) return;
-            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) return;
+            if (!strongSelf || strongSelf.tornDown || !strongSelf.wasPlayingBeforeBackground ||
+                UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                if (delay.doubleValue > 0.5 && task != UIBackgroundTaskInvalid) {
+                    [app endBackgroundTask:task];
+                    task = UIBackgroundTaskInvalid;
+                }
+                return;
+            }
             [[AVAudioSession sharedInstance] setActive:YES error:nil];
             if (![strongSelf isPlaying]) {
                 ((void (*)(id, SEL))objc_msgSend)(strongSelf.player, @selector(play));

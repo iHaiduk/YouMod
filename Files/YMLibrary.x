@@ -501,11 +501,6 @@ static void ymAppendStreamLines(NSArray<NSDictionary *> *streams, NSMutableArray
     self.swipeActionsIconView.alpha = 0;
 }
 
-- (void)pipTapped {
-    [self pokeOverlay];
-    [self startPictureInPicture];
-}
-
 - (void)menuTapped {
     if (self.menuTappedHandler) self.menuTappedHandler(self.menuButton);
 }
@@ -986,8 +981,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 
 #pragma mark - Starting / stopping
 
-static BOOL ymLibraryAutoPiPPending = NO;
-void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPPending = YES; }
+static NSDate *ymLibraryAutoPiPRequestedAt = nil;
+void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPRequestedAt = [NSDate date]; }
 
 - (void)startPictureInPicture {
     AVPlayerViewController *vc = self.playerVC;
@@ -1076,10 +1071,19 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPPending = YE
         // Pausing YouTube's player above can make YouTube release the audio session; take it back.
         YMLibraryActivatePlaybackSession();
         [weakSelf play];
-        if (ymLibraryAutoPiPPending) {
-            ymLibraryAutoPiPPending = NO;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ [weakSelf startPictureInPicture]; });
+        if (ymLibraryAutoPiPRequestedAt &&
+            [[NSDate date] timeIntervalSinceDate:ymLibraryAutoPiPRequestedAt] < 180) {
+            ymLibraryAutoPiPRequestedAt = nil;
+            for (NSNumber *delay in @[@0.8, @2.0, @4.0]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (strongSelf && strongSelf.active && !ymLibraryPiPActive)
+                        [strongSelf startPictureInPicture];
+                });
+            }
+        } else {
+            ymLibraryAutoPiPRequestedAt = nil;
         }
     }];
 }
@@ -1617,6 +1621,7 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPPending = YE
     // Layout brings the rows to the front; the queue controls and the
     // conversion spinner stay clickable/visible above them.
     if (self.overlayBar) [host bringSubviewToFront:self.overlayBar];
+    if (self.unlockButton && !self.unlockButton.hidden) [host bringSubviewToFront:self.unlockButton];
     if (self.convertingView && !self.convertingView.hidden)
         [host bringSubviewToFront:self.convertingView];
 }
@@ -2132,6 +2137,7 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPPending = YE
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || !strongSelf.active) return;
         if (![strongSelf isPlaying]) return; // paused: controls stay
+        if (strongSelf.playerVC.presentedViewController) { [strongSelf pokeOverlay]; return; }
         [UIView animateWithDuration:0.35 animations:^{
             strongSelf.overlayBar.alpha = 0.0;
         } completion:^(__unused BOOL finished) {
@@ -2197,6 +2203,11 @@ void YouModLibraryRequestAutoPiPOnNextStart(void) { ymLibraryAutoPiPPending = YE
 - (void)repeatTapped {
     self.repeatMode = (YMLibraryRepeatMode)((self.repeatMode + 1) % 3);
     [self refreshOverlay];
+}
+
+- (void)pipTapped {
+    [self pokeOverlay];
+    [self startPictureInPicture];
 }
 
 - (void)menuTapped {
