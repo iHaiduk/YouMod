@@ -1265,7 +1265,11 @@ static NSString * const kYMProbeCacheDefaultsKey = @"YouModAVPlayerProbeCacheV1"
         if (!host.view.window) {
             // Library may be off-screen (PiP/background next): present
             // from the topmost visible controller instead of losing it.
-            host = UIApplication.sharedApplication.keyWindow.rootViewController;
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                for (UIWindow *window in ((UIWindowScene *)scene).windows)
+                    if (window.isKeyWindow) host = window.rootViewController;
+            }
             while (host.presentedViewController) host = host.presentedViewController;
         }
         if (!host) return;
