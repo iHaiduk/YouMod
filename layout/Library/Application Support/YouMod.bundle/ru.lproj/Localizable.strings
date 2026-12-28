@@ -1068,3 +1068,16 @@
 "VLC_AUDIO_TRACK" = "Звук";
 "VLC_NO_TRACKS" = "В этом файле нет дорожек субтитров или звука";
 "VLC_SUBTITLE_TRACK" = "Субтитры";
+"PLAYER_AIRPLAY" = "AirPlay";
+"PLAYER_AIRPLAY_VLC_NOTE" = "AirPlay из этого плеера передаёт только звук; видео остаётся на телефоне";
+"PLAYER_ASPECT" = "Заполнение экрана";
+"PLAYER_ASPECT_FIT" = "Вписать";
+"PLAYER_ASPECT_FILL" = "Заполнить (обрезать)";
+"PLAYER_ASPECT_STRETCH" = "Растянуть";
+"PLAYER_SLEEP_TIMER" = "Таймер сна";
+"PLAYER_SLEEP_OFF" = "Выкл";
+"PLAYER_SLEEP_MINUTES_FMT" = "%ld минут";
+"PLAYER_SLEEP_END" = "Конец видео";
+"PLAYER_SHARE_FILE" = "Поделиться файлом";
+"PLAYER_LOCK_CONTROLS" = "Заблокировать контролы";
+"PLAYER_UNLOCK_CONTROLS" = "Разблокировать контролы";

@@ -812,6 +812,11 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, strong) UIButton *shuffleButton;
 @property (nonatomic, strong) UIButton *repeatButton;
 @property (nonatomic, strong) UIButton *menuButton;
+@property (nonatomic, strong) UIButton *unlockButton;
+@property (nonatomic, assign) BOOL controlsLocked;
+@property (nonatomic, assign) NSInteger aspectMode; // 0 fit, 1 fill, 2 stretch
+@property (nonatomic, strong) NSTimer *sleepTimer;
+@property (nonatomic, assign) NSInteger sleepMinutes; // 0 off, -1 end of video
 @property (nonatomic, strong) UIView *convertingView;
 @property (nonatomic, strong) UIImageView *audioArtworkView;
 @property (nonatomic, strong) UILabel *audioTitleLabel;
@@ -1015,6 +1020,11 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     ymLibraryPlayerVC = playerVC;
     ymLibraryPlayer = player;
     _sidecarOverlayEnabled = YES;
+    self.controlsLocked = NO;
+    self.aspectMode = 0;
+    _sleepMinutes = 0;
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
     ymLibraryPlayerDetached = NO;
     ymLibraryPiPActive = NO;
     ymLibraryPlaybackSuppressed = NO;
@@ -1023,6 +1033,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     // Remember YouTube's Now Playing entry so teardown can put it back
     // instead of leaving the lock screen blank.
     self.savedNowPlayingInfo = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    playerVC.videoGravity = AVLayerVideoGravityResizeAspect;
     [self buildOverlay];
     [self installPlayerObservers];
     [self installRemoteCommands];
@@ -1105,6 +1116,10 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     if (@available(iOS 13.0, *)) [MPNowPlayingInfoCenter defaultCenter].playbackState = MPNowPlayingPlaybackStateStopped;
     [self.overlayFadeTimer invalidate];
     self.overlayFadeTimer = nil;
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
+    _sleepMinutes = 0;
+    self.controlsLocked = NO;
     [self clearSidecarCaptions];
     [self.sidecarOriginalLabel removeFromSuperview];
     [self.sidecarTranslationLabel removeFromSuperview];
@@ -1258,6 +1273,14 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 - (void)itemDidPlayToEnd {
     if (!self.active) return;
     if (self.currentRow) [YMLibraryHelpers clearPlaybackPositionForURL:[NSURL fileURLWithPath:self.currentRow.path]];
+    if (self.sleepMinutes == -1) {
+        self.sleepMinutes = 0;
+        [self.player pause];
+        [self updateNowPlaying];
+        [self rebuildMenu];
+        [self pokeOverlay];
+        return;
+    }
     if (self.repeatMode == YMLibraryRepeatModeOne) {
         [self seekToTime:0];
         [self play];
@@ -1951,8 +1974,17 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
                                              action:@selector(menuTapped)];
     self.menuButton.showsMenuAsPrimaryAction = YES;
 
+    // AirPlay: AVPlayer sends video+audio to the TV natively.
+    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] initWithFrame:CGRectMake(0, 0, 38, 38)];
+    routePicker.tintColor = [UIColor whiteColor];
+    routePicker.activeTintColor = [YMHelpers accentColor];
+    routePicker.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    routePicker.layer.cornerRadius = 19;
+    routePicker.accessibilityLabel = LOC(@"PLAYER_AIRPLAY");
+    [routePicker.widthAnchor constraintEqualToConstant:38].active = YES;
+    [routePicker.heightAnchor constraintEqualToConstant:38].active = YES;
     self.overlayBar = [[UIStackView alloc] initWithArrangedSubviews:@[
-        self.previousButton, self.nextButton, self.shuffleButton, self.repeatButton, self.menuButton]];
+        self.previousButton, self.nextButton, self.shuffleButton, self.repeatButton, routePicker, self.menuButton]];
     self.overlayBar.axis = UILayoutConstraintAxisHorizontal;
     self.overlayBar.spacing = 8;
     self.overlayBar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2016,6 +2048,16 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         [self.audioTitleLabel.leadingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.leadingAnchor constant:24],
         [self.audioTitleLabel.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-24],
     ]];
+    self.unlockButton = [self overlayButtonWithSymbol:@"lock.fill"
+                                                label:LOC(@"PLAYER_UNLOCK_CONTROLS")
+                                               action:@selector(unlockTapped)];
+    self.unlockButton.hidden = YES;
+    self.unlockButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:self.unlockButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.unlockButton.trailingAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [self.unlockButton.bottomAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.bottomAnchor constant:-72],
+    ]];
     // A tap anywhere on the video brings the overlay bar back from its
     // fade. Pure observer: never cancels touches and recognizes alongside
     // the system player's own gestures (controls toggle, double-tap seek).
@@ -2030,7 +2072,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 }
 
 - (void)overlayTapRecognized {
-    if (self.active) [self pokeOverlay];
+    if (self.active && !self.controlsLocked) [self pokeOverlay];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -2042,6 +2084,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 // sits on the video; any tap brings them back and restarts the timer. On
 // pause they stay visible. Caption rows are separate views, untouched.
 - (void)pokeOverlay {
+    if (self.controlsLocked) return;
     self.overlayBar.alpha = 1.0;
     self.overlayBar.userInteractionEnabled = YES;
     self.overlayBar.accessibilityElementsHidden = NO;
@@ -2121,6 +2164,45 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 - (void)menuTapped {
     [self pokeOverlay];
     [self rebuildMenu];
+}
+
+- (void)setSleepMinutes:(NSInteger)minutes {
+    _sleepMinutes = minutes;
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
+    if (minutes > 0) {
+        __weak typeof(self) weakSelf = self;
+        self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:minutes * 60.0 repeats:NO
+            block:^(__unused NSTimer *timer) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf || !strongSelf.active) return;
+                strongSelf->_sleepMinutes = 0;
+                [strongSelf pause];
+                [strongSelf rebuildMenu];
+                [strongSelf pokeOverlay];
+            }];
+    }
+    [self rebuildMenu];
+    [self pokeOverlay];
+}
+
+- (void)lockTapped {
+    self.controlsLocked = YES;
+    [self.overlayFadeTimer invalidate];
+    self.overlayBar.alpha = 0.0;
+    self.overlayBar.userInteractionEnabled = NO;
+    self.unlockButton.hidden = NO;
+    [self.playerVC.contentOverlayView bringSubviewToFront:self.unlockButton];
+    [YMAdjustGestureController setEnabled:NO forView:self.playerVC.view];
+    self.playerVC.showsPlaybackControls = NO;
+}
+
+- (void)unlockTapped {
+    self.controlsLocked = NO;
+    self.unlockButton.hidden = YES;
+    [YMAdjustGestureController setEnabled:YES forView:self.playerVC.view];
+    self.playerVC.showsPlaybackControls = YES;
+    [self pokeOverlay];
 }
 
 // The system player UI does not reliably offer speed/subtitle selection for local
@@ -2205,7 +2287,51 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
                                       identifier:nil
                                          options:0
                                         children:subtitleActions];
-    self.menuButton.menu = [UIMenu menuWithTitle:@"" children:@[speedMenu, subtitleMenu]];
+    NSArray<NSString *> *aspectTitles = @[LOC(@"PLAYER_ASPECT_FIT"), LOC(@"PLAYER_ASPECT_FILL"), LOC(@"PLAYER_ASPECT_STRETCH")];
+    NSMutableArray<UIMenuElement *> *aspectActions = [NSMutableArray array];
+    [aspectTitles enumerateObjectsUsingBlock:^(NSString *title, NSUInteger i, __unused BOOL *stop) {
+        UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil
+            handler:^(__unused UIAction *a) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.aspectMode = (NSInteger)i;
+                strongSelf.playerVC.videoGravity = i == 1 ? AVLayerVideoGravityResizeAspectFill
+                    : i == 2 ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspect;
+                [strongSelf rebuildMenu];
+                [strongSelf pokeOverlay];
+            }];
+        action.state = self.aspectMode == (NSInteger)i ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [aspectActions addObject:action];
+    }];
+    UIMenu *aspectMenu = [UIMenu menuWithTitle:LOC(@"PLAYER_ASPECT")
+                                         image:[UIImage systemImageNamed:@"aspectratio"]
+                                    identifier:nil options:0 children:aspectActions];
+    NSMutableArray<UIMenuElement *> *sleepActions = [NSMutableArray array];
+    for (NSNumber *minutes in @[@0, @15, @30, @45, @60, @-1]) {
+        NSString *title = minutes.integerValue == 0 ? LOC(@"PLAYER_SLEEP_OFF")
+            : minutes.integerValue == -1 ? LOC(@"PLAYER_SLEEP_END")
+            : [NSString stringWithFormat:LOC(@"PLAYER_SLEEP_MINUTES_FMT"), (long)minutes.integerValue];
+        UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil
+            handler:^(__unused UIAction *a) { [weakSelf setSleepMinutes:minutes.integerValue]; }];
+        action.state = self.sleepMinutes == minutes.integerValue ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [sleepActions addObject:action];
+    }
+    UIMenu *sleepMenu = [UIMenu menuWithTitle:LOC(@"PLAYER_SLEEP_TIMER")
+                                        image:[UIImage systemImageNamed:@"moon"]
+                                   identifier:nil options:0 children:sleepActions];
+    UIAction *shareAction = [UIAction actionWithTitle:LOC(@"PLAYER_SHARE_FILE")
+        image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
+        handler:^(__unused UIAction *a) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf.currentRow.path)
+                YouModShareItem([NSURL fileURLWithPath:strongSelf.currentRow.path],
+                                strongSelf.playerVC, strongSelf.menuButton);
+        }];
+    UIAction *lockAction = [UIAction actionWithTitle:LOC(@"PLAYER_LOCK_CONTROLS")
+        image:[UIImage systemImageNamed:@"lock"] identifier:nil
+        handler:^(__unused UIAction *a) { [weakSelf lockTapped]; }];
+    self.menuButton.menu = [UIMenu menuWithTitle:@""
+        children:@[speedMenu, subtitleMenu, aspectMenu, sleepMenu, shareAction, lockAction]];
 }
 
 @end

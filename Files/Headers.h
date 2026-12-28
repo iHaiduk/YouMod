@@ -652,6 +652,7 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 // brightness, right half volume, pill indicator (YMAdjustGestures.x).
 @interface YMAdjustGestureController : NSObject
 + (void)installOnView:(UIView *)view;
++ (void)setEnabled:(BOOL)enabled forView:(UIView *)view;
 @end
 
 // Fullscreen player for downloaded files: queue over the displayed library list,

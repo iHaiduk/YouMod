@@ -1070,3 +1070,16 @@
 "VLC_AUDIO_TRACK" = "Audio";
 "VLC_NO_TRACKS" = "No caption or audio tracks in this file";
 "VLC_SUBTITLE_TRACK" = "Subtitles";
+"PLAYER_AIRPLAY" = "AirPlay";
+"PLAYER_AIRPLAY_VLC_NOTE" = "AirPlay sends audio only from this player; video stays on the phone";
+"PLAYER_ASPECT" = "Fill screen";
+"PLAYER_ASPECT_FIT" = "Fit";
+"PLAYER_ASPECT_FILL" = "Fill (crop)";
+"PLAYER_ASPECT_STRETCH" = "Stretch";
+"PLAYER_SLEEP_TIMER" = "Sleep timer";
+"PLAYER_SLEEP_OFF" = "Off";
+"PLAYER_SLEEP_MINUTES_FMT" = "%ld minutes";
+"PLAYER_SLEEP_END" = "End of video";
+"PLAYER_SHARE_FILE" = "Share file";
+"PLAYER_LOCK_CONTROLS" = "Lock controls";
+"PLAYER_UNLOCK_CONTROLS" = "Unlock controls";

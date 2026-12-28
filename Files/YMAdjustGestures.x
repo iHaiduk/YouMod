@@ -21,6 +21,7 @@
 @property (nonatomic, assign) BOOL adjustingVolume;
 @property (nonatomic, assign) float startValue;
 @property (nonatomic, assign) CGFloat startTranslationY;
+@property (nonatomic, assign) BOOL enabled;
 @end
 
 static const void *kYMAdjustGestureControllerKey = &kYMAdjustGestureControllerKey;
@@ -30,6 +31,7 @@ static const void *kYMAdjustGestureControllerKey = &kYMAdjustGestureControllerKe
 + (void)installOnView:(UIView *)view {
     if (!view || objc_getAssociatedObject(view, kYMAdjustGestureControllerKey)) return;
     YMAdjustGestureController *controller = [YMAdjustGestureController new];
+    controller.enabled = YES;
     controller.hostView = view;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:controller action:@selector(handlePan:)];
@@ -57,12 +59,19 @@ static const void *kYMAdjustGestureControllerKey = &kYMAdjustGestureControllerKe
     return nil;
 }
 
++ (void)setEnabled:(BOOL)enabled forView:(UIView *)view {
+    YMAdjustGestureController *controller =
+        objc_getAssociatedObject(view, kYMAdjustGestureControllerKey);
+    controller.enabled = enabled;
+}
+
 #pragma mark - Gesture delegate
 
 // Only vertical-dominant pans begin: horizontal movement stays with
 // seek/scrub gestures, a plain tap never starts a pan, and touches on
 // controls (buttons, seek slider) are left to the controls.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (!self.enabled) return NO;
     UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
     CGPoint velocity = [pan velocityInView:self.hostView];
     return fabs(velocity.y) > fabs(velocity.x);

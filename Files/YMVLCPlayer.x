@@ -1,6 +1,7 @@
 #import "Headers.h"
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #import <dlfcn.h>
 #import <objc/message.h>
 
@@ -53,7 +54,8 @@ enum {
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.05 || !self.userInteractionEnabled) return nil;
     for (UIView *subview in self.subviews.reverseObjectEnumerator) {
-        if (![subview isKindOfClass:[UIControl class]]) continue;
+        if (![subview isKindOfClass:[UIControl class]] &&
+            ![subview isKindOfClass:[AVRoutePickerView class]]) continue;
         CGPoint local = [self convertPoint:point toView:subview];
         UIView *hit = [subview hitTest:local withEvent:event];
         if (hit) return hit;
@@ -94,6 +96,12 @@ enum {
 @property (nonatomic, strong) NSDate *loadStartedAt;
 @property (nonatomic, assign) BOOL hasPlayed;
 @property (nonatomic, assign) BOOL tornDown;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIButton *unlockButton;
+@property (nonatomic, assign) BOOL controlsLocked;
+@property (nonatomic, assign) NSInteger aspectMode; // 0 fit, 1 fill/crop, 2 stretch
+@property (nonatomic, strong) NSTimer *sleepTimer;
+@property (nonatomic, assign) NSInteger sleepMinutes; // 0 off, -1 end of video
 - (NSTimeInterval)currentTime;
 - (void)seekTo:(NSTimeInterval)seconds;
 @end
@@ -173,7 +181,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     close.frame = CGRectMake(16, 48, 44, 44);
     [self.controlsView addSubview:close];
 
-    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 188, 44)];
+    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(68, 48, self.view.bounds.size.width - 292, 44)];
     self.titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     self.titleLabel.textColor = UIColor.whiteColor;
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
@@ -181,16 +189,40 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self.controlsView addSubview:self.titleLabel];
 
     CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    // AirPlay route picker: libVLC renders video itself, so AirPlay
+    // carries audio only here (note in the ... menu); no fake video claim.
+    AVRoutePickerView *routePicker = [[AVRoutePickerView alloc] initWithFrame:CGRectMake(w - 216, 48, 44, 44)];
+    routePicker.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    routePicker.tintColor = UIColor.whiteColor;
+    routePicker.activeTintColor = [YMHelpers accentColor];
+    routePicker.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.45];
+    routePicker.layer.cornerRadius = 22;
+    routePicker.accessibilityLabel = LOC(@"PLAYER_AIRPLAY");
+    [self.controlsView addSubview:routePicker];
     self.captionsButton = [self controlButton:@"captions.bubble" action:@selector(captionsTapped)];
-    self.captionsButton.frame = CGRectMake(w - 112, 48, 44, 44);
+    self.captionsButton.frame = CGRectMake(w - 164, 48, 44, 44);
     self.captionsButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.captionsButton.accessibilityLabel = LOC(@"CAPTION_BUTTON");
     [self.controlsView addSubview:self.captionsButton];
     UIButton *language = [self controlButton:@"globe" action:@selector(languageTapped)];
-    language.frame = CGRectMake(w - 60, 48, 44, 44);
+    language.frame = CGRectMake(w - 112, 48, 44, 44);
     language.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     language.accessibilityLabel = LOC(@"VLC_LANGUAGES");
     [self.controlsView addSubview:language];
+    self.moreButton = [self controlButton:@"ellipsis" action:@selector(moreTapped)];
+    self.moreButton.frame = CGRectMake(w - 60, 48, 44, 44);
+    self.moreButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    self.moreButton.showsMenuAsPrimaryAction = YES;
+    [self.controlsView addSubview:self.moreButton];
+    [self rebuildMoreMenu];
+    // Unlock affordance while controls are locked: small, bottom-right,
+    // outside controlsView so auto-hide never takes it away.
+    self.unlockButton = [self controlButton:@"lock.fill" action:@selector(unlockTapped)];
+    self.unlockButton.frame = CGRectMake(w - 60, h - 108, 44, 44);
+    self.unlockButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
+    self.unlockButton.accessibilityLabel = LOC(@"PLAYER_UNLOCK_CONTROLS");
+    self.unlockButton.hidden = YES;
+    [self.view addSubview:self.unlockButton];
     UIButton *prev = [self controlButton:@"backward.end.fill" action:@selector(previousTapped)];
     prev.frame = CGRectMake(w / 2 - 110, h / 2 - 28, 56, 56);
     prev.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
@@ -240,6 +272,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self bringOverlayToFront];
+    if (self.aspectMode != 0) [self applyAspectMode];
     YMDualLayoutCaptionLabel(self.originalCaptionLabel, YES, self.view);
     YMDualLayoutCaptionLabel(self.translationCaptionLabel, NO, self.view);
 }
@@ -274,6 +307,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self.player setValue:media forKey:@"media"];
     ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(play));
     [self applyRate];
+    [self applyAspectMode];
     [self updateNowPlaying];
     [self pokeControls];
 }
@@ -302,6 +336,12 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     NSInteger state = [[self.player valueForKey:@"state"] integerValue];
     if (state == YMVLCStateEnded) {
         [self savePosition];
+        if (self.sleepMinutes == -1) {
+            self.sleepMinutes = 0;
+            [self rebuildMoreMenu];
+            [self pokeControls];
+            return;
+        }
         if (self.index + 1 < (NSInteger)self.queue.count) {
             self.index++;
             [self loadCurrentRow];
@@ -395,6 +435,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
 }
 
 - (void)toggleControls {
+    if (self.controlsLocked) return;
     if (self.controlsView.hidden || self.controlsView.alpha < 0.5) [self pokeControls];
     else if ([self isPlaying]) {
         [self.hideTimer invalidate];
@@ -451,6 +492,8 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     if (self.originalCaptionLabel) [self.view bringSubviewToFront:self.originalCaptionLabel];
     if (self.translationCaptionLabel) [self.view bringSubviewToFront:self.translationCaptionLabel];
     [self.view bringSubviewToFront:self.controlsView];
+    if (self.unlockButton && !self.unlockButton.hidden)
+        [self.view bringSubviewToFront:self.unlockButton];
 }
 
 - (void)updateCaptionsButton {
@@ -589,6 +632,128 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     [self pokeControls];
 }
 
+- (NSString *)screenRatioString {
+    CGSize size = self.view.bounds.size;
+    if (size.width < 1 || size.height < 1) return nil;
+    return [NSString stringWithFormat:@"%d:%d", (int)lround(size.width), (int)lround(size.height)];
+}
+
+- (void)applyAspectMode {
+    if (!self.player) return;
+    NSString *ratio = [self screenRatioString];
+    id aspect = self.aspectMode == 2 ? ratio : nil;
+    id crop = self.aspectMode == 1 ? ratio : nil;
+    if ([self.player respondsToSelector:@selector(setVideoAspectRatio:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(self.player, @selector(setVideoAspectRatio:), aspect);
+    if ([self.player respondsToSelector:@selector(setVideoCropGeometry:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(self.player, @selector(setVideoCropGeometry:), crop);
+}
+
+- (void)setSleepMinutes:(NSInteger)minutes {
+    _sleepMinutes = minutes;
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
+    if (minutes > 0) {
+        __weak typeof(self) weakSelf = self;
+        self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:minutes * 60.0 repeats:NO
+            block:^(__unused NSTimer *timer) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf->_sleepMinutes = 0;
+                if ([strongSelf isPlaying]) [strongSelf playPauseTapped];
+                [strongSelf rebuildMoreMenu];
+                [strongSelf pokeControls];
+            }];
+    }
+    [self rebuildMoreMenu];
+    [self pokeControls];
+}
+
+- (void)moreTapped { [self pokeControls]; [self rebuildMoreMenu]; }
+
+- (void)rebuildMoreMenu {
+    if (!self.moreButton) return;
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *speed = [NSMutableArray array];
+    for (NSNumber *rateNumber in @[@0.5, @0.75, @1.0, @1.25, @1.5, @1.75, @2.0]) {
+        float rate = rateNumber.floatValue;
+        UIAction *action = [UIAction actionWithTitle:
+            [NSString stringWithFormat:@"%@×", rate == 1.0f ? @"1" : [NSString stringWithFormat:@"%g", rate]]
+            image:nil identifier:nil handler:^(__unused UIAction *a) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.rate = rate;
+                [strongSelf applyRate];
+                [strongSelf pokeControls];
+            }];
+        action.state = fabsf(self.rate - rate) < 0.01f ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [speed addObject:action];
+    }
+    NSArray<NSString *> *aspectTitles = @[LOC(@"PLAYER_ASPECT_FIT"), LOC(@"PLAYER_ASPECT_FILL"), LOC(@"PLAYER_ASPECT_STRETCH")];
+    NSMutableArray<UIMenuElement *> *aspect = [NSMutableArray array];
+    [aspectTitles enumerateObjectsUsingBlock:^(NSString *title, NSUInteger i, __unused BOOL *stop) {
+        UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil
+            handler:^(__unused UIAction *a) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.aspectMode = (NSInteger)i;
+                [strongSelf applyAspectMode];
+                [strongSelf rebuildMoreMenu];
+                [strongSelf pokeControls];
+            }];
+        action.state = self.aspectMode == (NSInteger)i ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [aspect addObject:action];
+    }];
+    NSMutableArray<UIMenuElement *> *sleep = [NSMutableArray array];
+    for (NSNumber *minutes in @[@0, @15, @30, @45, @60, @-1]) {
+        NSString *title = minutes.integerValue == 0 ? LOC(@"PLAYER_SLEEP_OFF")
+            : minutes.integerValue == -1 ? LOC(@"PLAYER_SLEEP_END")
+            : [NSString stringWithFormat:LOC(@"PLAYER_SLEEP_MINUTES_FMT"), (long)minutes.integerValue];
+        UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil
+            handler:^(__unused UIAction *a) { [weakSelf setSleepMinutes:minutes.integerValue]; }];
+        action.state = self.sleepMinutes == minutes.integerValue ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [sleep addObject:action];
+    }
+    UIAction *note = [UIAction actionWithTitle:LOC(@"PLAYER_AIRPLAY_VLC_NOTE")
+        image:[UIImage systemImageNamed:@"airplayvideo"] identifier:nil
+        handler:^(__unused UIAction *a) {}];
+    note.attributes = UIMenuElementAttributesDisabled;
+    UIAction *share = [UIAction actionWithTitle:LOC(@"PLAYER_SHARE_FILE")
+        image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
+        handler:^(__unused UIAction *a) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            YMLibraryRow *row = strongSelf.currentRow;
+            if (row.path) YouModShareItem([NSURL fileURLWithPath:row.path], strongSelf, strongSelf.moreButton);
+        }];
+    UIAction *lock = [UIAction actionWithTitle:LOC(@"PLAYER_LOCK_CONTROLS")
+        image:[UIImage systemImageNamed:@"lock"] identifier:nil
+        handler:^(__unused UIAction *a) { [weakSelf lockTapped]; }];
+    self.moreButton.menu = [UIMenu menuWithTitle:@"" children:@[
+        [UIMenu menuWithTitle:[YMLibraryHelpers localizedText:@"LIBRARY_PLAYER_SPEED" fallback:@"Playback speed"]
+                        image:[UIImage systemImageNamed:@"speedometer"] identifier:nil options:0 children:speed],
+        [UIMenu menuWithTitle:LOC(@"PLAYER_ASPECT")
+                        image:[UIImage systemImageNamed:@"aspectratio"] identifier:nil options:0 children:aspect],
+        [UIMenu menuWithTitle:LOC(@"PLAYER_SLEEP_TIMER")
+                        image:[UIImage systemImageNamed:@"moon"] identifier:nil options:0 children:sleep],
+        note, share, lock]];
+}
+
+- (void)lockTapped {
+    self.controlsLocked = YES;
+    [self.hideTimer invalidate];
+    self.controlsView.hidden = YES;
+    self.unlockButton.hidden = NO;
+    [YMAdjustGestureController setEnabled:NO forView:self.view];
+    [self bringOverlayToFront];
+}
+
+- (void)unlockTapped {
+    self.controlsLocked = NO;
+    self.unlockButton.hidden = YES;
+    [YMAdjustGestureController setEnabled:YES forView:self.view];
+    [self pokeControls];
+}
+
 - (void)closeTapped {
     [self savePosition];
     [self teardown];
@@ -604,6 +769,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     self.remoteTargets = nil;
     [self.tickTimer invalidate];
     [self.hideTimer invalidate];
+    [self.sleepTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     ((void (*)(id, SEL))objc_msgSend)(self.player, @selector(stop));
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
