@@ -84,4 +84,6 @@
                   completion:(void (^)(NSURL *videoURL, NSURL *audioURL, NSString *err))completion;
 // The picked format's xtags from a format stream (nil = none / no preference).
 + (NSData *)xtagsForStream:(YTIFormatStream *)stream;
+// Where partial track files + resume state live (Application Support).
++ (NSURL *)partialDirectory;
 @end

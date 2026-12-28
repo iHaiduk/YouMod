@@ -89,6 +89,17 @@ static const int kSABRMaxRequestsWithoutProgress = 400;
 static const int kSABRMaxEmptyRounds = 8; // pacing cap needs rounds to grow to the server backoff
 static const int kSABRMaxResyncs = 1;
 
+// Stall error shared with the download queue: it recognises this exact
+// string and, after a same-format retry also stalls, re-queues the job
+// with a compatible format instead of failing it for good. Keep the
+// fallback text in sync with DownloadQueue.x.
+static NSString *SABRStalledError(void) {
+    NSString *s = LOC(@"DOWNLOAD_STALLED");
+    return (s.length == 0 || [s isEqualToString:@"DOWNLOAD_STALLED"])
+        ? @"Download stalled: YouTube stopped sending this format. Retry continues from where it stopped."
+        : s;
+}
+
 #pragma mark - Protobuf helpers (base-128 varint; distinct from the UMP varint above)
 
 // Protobuf wire types (low 3 bits of a field key).
@@ -1123,7 +1134,10 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                 dispatch_async([YMSABRHelpers queue], ^{
                     if (finished) return;
                     NSString *u = nil; NSData *c = nil;
-                    if (!response || !SABRExtractSession(response, &u, &c)) { finish(why); return; }
+                    if (!response || !SABRExtractSession(response, &u, &c)) {
+                        finish([why isEqualToString:@"request cap without progress"] ? SABRStalledError() : why);
+                        return;
+                    }
                     sessionURL = u; sessionConfig = c;
                     ss.cookie = nil; [ss.contexts removeAllObjects];
                     ss.protectionStatus = 0; ss.backoffMs = 0;
@@ -1141,7 +1155,7 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             if (++requestsWithoutProgress > kSABRMaxRequestsWithoutProgress) {
                 // Session refresh + resume from current seq, not a dead fail.
                 requestsWithoutProgress = 0;
-                if (!resync(@"request cap without progress")) finish(@"Request limit reached without progress; Retry continues from where it stopped");
+                if (!resync(@"request cap without progress")) finish(SABRStalledError());
                 return;
             }
             inFlight++;
@@ -1293,7 +1307,10 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
                         [YMPlayerResolver appendLog:[NSString stringWithFormat:
                             @"SABR empty round, pacing cap now %llums (server backoff %llums)", backoffCapMs, ss.backoffMs]];
                     }
-                    if (emptyRounds >= kSABRMaxEmptyRounds) { fail(@"No forward progress for several rounds! (If on A17 or below, get YTUHD and enable VP9/AV1!)"); return; }
+                    // fail() first refreshes the session and resumes from the
+                    // current seq; only a stall on the fresh session too
+                    // reaches the queue, which then switches format.
+                    if (emptyRounds >= kSABRMaxEmptyRounds) { fail(SABRStalledError()); return; }
                     // NextRequestPolicy backoff paces delivery to playback
                     // bitrate when honored in full (the 150-200 KB/s cap).
                     // Cap it adaptively: sequential requests only, and empty
@@ -1402,6 +1419,18 @@ static NSData *SABRBuildNativeBody(NSData *native, NSData *ustreamerConfig, NSDa
             if (itag) [YMSABRHelpers clearPartialTrack:key itag:itag];
             else [YMSABRHelpers clearPartialState:key deleteFiles:NO];
         }
+    });
+}
++ (void)clearPartialsForVideoID:(NSString *)videoID {
+    if (!videoID.length) return;
+    dispatch_async([YMSABRHelpers queue], ^{
+        // Partial files/state are named "<videoID>_<videoItag>_<audioItag>…";
+        // video IDs are fixed-length, so the underscore prefix is exact.
+        NSString *prefix = [videoID stringByAppendingString:@"_"];
+        NSURL *dir = [YMSABRHelpers partialDirectory];
+        for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir.path error:nil])
+            if ([name hasPrefix:prefix])
+                [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:name] error:nil];
     });
 }
 + (void)cancelCurrent {

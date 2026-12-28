@@ -77,6 +77,7 @@
 "PHOTO_ACCESS_DENINED" = "Доступ к Фото запрещён";
 "SAVE_FAILED" = "Не удалось сохранить";
 "DOWNLOAD_FAILED" = "Не удалось скачать";
+"DOWNLOAD_STALLED" = "Скачивание зависло: YouTube перестал отдавать этот формат. Повтор продолжит с того же места.";
 "MERGING_VID" = "Объединение видео...";
 "DOWNLOAD_CANCELLED" = "Скачивание отменено";
 "ALREADY_DOWNLOADING" = "Скачивание уже выполняется";

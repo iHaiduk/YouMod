@@ -131,6 +131,46 @@ static YMFormat *YMPickVideo(NSArray<YMFormat *> *formats, NSDictionary *pref) {
     return best ?: rows.lastObject;
 }
 
+// A format the server stops sending (VP9/AV1 it will not serve this
+// client, an enhanced-bitrate rung, ...) stalls every retry identically.
+// Step the job's preference down to a format that downloads: first the
+// compatible H.264+AAC pair at the same height, then lower H.264 rungs.
+// Returns NO when already at the lowest rung. The new format honestly
+// restarts its tracks; the stalled pair's partials are dropped.
+static BOOL YMDowngradePreferenceForStall(YMQueueJob *job) {
+    NSMutableDictionary *pref = [job.preference mutableCopy] ?: [NSMutableDictionary dictionary];
+    BOOL audioOnly = [pref[@"audioOnly"] boolValue];
+    BOOL changed = NO;
+    // The stall may be the soundtrack, not the video: switch audio to
+    // AAC too. Pinned soundtracks keep their language — startJob remaps
+    // each key to the mp4a variant of the same audio track.
+    if (![pref[@"acodec"] isEqualToString:@"mp4a"]) { pref[@"acodec"] = @"mp4a"; changed = YES; }
+    if (!audioOnly) {
+        // Height ladder of real rungs: a 4320 cap already downloads the
+        // tallest avc1 (1080), so stepping to 1080 would change nothing.
+        int height = [pref[@"height"] intValue];
+        int next = height > 1920 ? 720 : height > 1280 ? 1280 : height > 720 ? 720
+                 : height > 480 ? 480 : height > 360 ? 360 : 0;
+        if (![pref[@"vcodec"] isEqualToString:@"avc1"]) {
+            pref[@"vcodec"] = @"avc1"; changed = YES;
+            // Photos formats are pre-filtered to avc1/HEVC, so a stale
+            // vp09/av01 preference already downloaded avc1: step height
+            // in the same downgrade or the retry repeats the same itag.
+            if (job.destination == YMDownloadDestinationPhotos && next) pref[@"height"] = @(next);
+        } else if (next) {
+            pref[@"height"] = @(next); changed = YES;
+        }
+    }
+    if (!changed) return NO;
+    job.preference = pref;
+    // Partials are keyed by the itag pair, so the new format cannot
+    // resume them; drop the stalled pair instead of orphaning gigabytes.
+    [YMSABR clearPartialsForVideoID:job.videoID];
+    [YMPlayerResolver appendLog:[NSString stringWithFormat:
+        @"queue: %@ stalled, switching format preference to %@", job.videoID, pref]];
+    return YES;
+}
+
 static NSString *YMAudioKey(YMFormat *f) { return [NSString stringWithFormat:@"%d|%@", f.itag, f.xtags ?: @""]; }
 
 static YMFormat *YMPickAudio(NSArray<YMFormat *> *formats, NSDictionary *pref) {
@@ -576,7 +616,18 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
     NSMutableArray<YMFormat *> *audios = [NSMutableArray array];
     for (NSString *key in job.audioKeys) {
         for (YMFormat *f in formats) {
-            if (f.isAudio && [YMAudioKey(f) isEqualToString:key] && ![audios containsObject:f]) { [audios addObject:f]; break; }
+            if (!f.isAudio || ![YMAudioKey(f) isEqualToString:key]) continue;
+            // After a stall downgrade the preference is AAC while the
+            // pinned key still names the opus variant: take the mp4a
+            // variant of the same soundtrack, keeping its language.
+            if ([job.preference[@"acodec"] isEqualToString:@"mp4a"]
+                    && ![f.codec isEqualToString:@"mp4a"] && f.audioTrackID.length) {
+                for (YMFormat *g in formats)
+                    if (g.isAudio && [g.codec isEqualToString:@"mp4a"]
+                            && [g.audioTrackID isEqualToString:f.audioTrackID]) { f = g; break; }
+            }
+            if (![audios containsObject:f]) [audios addObject:f];
+            break;
         }
     }
     if (audios.count == 0 && audio) [audios addObject:audio];
@@ -624,6 +675,15 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
         if (!ok && j.autoRetries < kYMQueueAutoRetries && [self.jobs containsObject:j]) {
             // Same as tapping retry: resolve again and start over.
             j.autoRetries++;
+            // A stall already survived a session refresh inside SABR and
+            // one same-format retry here; the last automatic retry
+            // switches to a compatible format instead of stalling again.
+            // The downgraded preference persists, so a manual Retry after
+            // that steps down further rather than looping on this format.
+            BOOL stalled = [err isEqualToString:YMQLoc(@"DOWNLOAD_STALLED",
+                @"Download stalled: YouTube stopped sending this format. Retry continues from where it stopped.")];
+            if (stalled && j.autoRetries == kYMQueueAutoRetries)
+                YMDowngradePreferenceForStall(j);
             [YMPlayerResolver appendLog:[NSString stringWithFormat:@"queue: %@ failed (%@), automatic retry %d/%d", j.videoID, err, j.autoRetries, kYMQueueAutoRetries]];
             [YMSABR useResolvedResponse:nil capture:nil];
             if (self.running == j) self.running = nil;

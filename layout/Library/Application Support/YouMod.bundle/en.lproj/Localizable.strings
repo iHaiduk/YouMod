@@ -78,6 +78,7 @@
 "PHOTO_ACCESS_DENINED" = "Photos access denied";
 "SAVE_FAILED" = "Save failed";
 "DOWNLOAD_FAILED" = "Download failed";
+"DOWNLOAD_STALLED" = "Download stalled: YouTube stopped sending this format. Retry continues from where it stopped.";
 "MERGING_VID" = "Merging video...";
 "DOWNLOAD_CANCELLED" = "Download cancelled";
 "ALREADY_DOWNLOADING" = "Already downloading";
