@@ -140,6 +140,8 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     tap.delegate = self;
     tap.cancelsTouchesInView = NO;
     [self.tapCatcherView addGestureRecognizer:tap];
+    // Left-half vertical swipe = brightness, right half = volume.
+    [YMAdjustGestureController installOnView:self.view];
 
     [self buildControls];
     self.originalCaptionLabel.userInteractionEnabled = NO;

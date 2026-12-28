@@ -2007,6 +2007,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     tap.cancelsTouchesInView = NO;
     tap.delegate = self;
     [self.playerVC.view addGestureRecognizer:tap];
+    // Left-half vertical swipe = brightness, right half = volume.
+    [YMAdjustGestureController installOnView:self.playerVC.view];
     [self pokeOverlay];
 }
 

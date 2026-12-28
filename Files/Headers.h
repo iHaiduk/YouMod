@@ -648,6 +648,12 @@ typedef NS_ENUM(NSUInteger, GestureSection) {
 - (void)playerViewController:(AVPlayerViewController *)playerViewController failedToStartPictureInPictureWithError:(NSError *)error;
 @end
 
+// Vertical adjust gestures for the downloaded-video players: left half
+// brightness, right half volume, pill indicator (YMAdjustGestures.x).
+@interface YMAdjustGestureController : NSObject
++ (void)installOnView:(UIView *)view;
+@end
+
 // Fullscreen player for downloaded files: queue over the displayed library list,
 // resume, Now Playing + remote commands, speed/subtitles, shuffle/repeat (YMLibrary.x).
 @interface YMLibraryPlayerViewController : AVPlayerViewController
