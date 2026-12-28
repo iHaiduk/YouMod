@@ -148,7 +148,7 @@ static BOOL YMDowngradePreferenceForStall(YMQueueJob *job) {
     if (!audioOnly) {
         // Height ladder of real rungs: a 4320 cap already downloads the
         // tallest avc1 (1080), so stepping to 1080 would change nothing.
-        int height = [pref[@"height"] intValue];
+        int height = [(NSNumber *)pref[@"height"] intValue];
         int next = height > 1920 ? 720 : height > 1280 ? 1280 : height > 720 ? 720
                  : height > 480 ? 480 : height > 360 ? 360 : 0;
         if (![pref[@"vcodec"] isEqualToString:@"avc1"]) {
@@ -620,13 +620,14 @@ static void YMBatchJobFinished(YMQueueJob *job, BOOL success) {
             // After a stall downgrade the preference is AAC while the
             // pinned key still names the opus variant: take the mp4a
             // variant of the same soundtrack, keeping its language.
+            YMFormat *picked = f;
             if ([job.preference[@"acodec"] isEqualToString:@"mp4a"]
                     && ![f.codec isEqualToString:@"mp4a"] && f.audioTrackID.length) {
                 for (YMFormat *g in formats)
                     if (g.isAudio && [g.codec isEqualToString:@"mp4a"]
-                            && [g.audioTrackID isEqualToString:f.audioTrackID]) { f = g; break; }
+                            && [g.audioTrackID isEqualToString:f.audioTrackID]) { picked = g; break; }
             }
-            if (![audios containsObject:f]) [audios addObject:f];
+            if (![audios containsObject:picked]) [audios addObject:picked];
             break;
         }
     }
