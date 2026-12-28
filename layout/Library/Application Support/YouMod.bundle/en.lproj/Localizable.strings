@@ -96,6 +96,7 @@
 "FILES_HINT_AUDIO_COMPATIBLE" = "AAC audio. (Plays in the built-in iOS player)";
 "FILES_HINT_VIDEO" = "%@ video is more efficient and higher quality, but the built-in iOS player cannot play it. Use a player like VLC.";
 "FILES_HINT_COMPATIBLE" = "H.264 video with AAC audio. (Plays in the built-in iOS player)";
+"FILES_HINT_DIRECT" = "%@ video with AAC audio. (Plays directly in the app, HDR preserved)";
 "FILES_HINT_BOTH" = "%@ video and %@ audio are more efficient and higher quality, but the built-in iOS player cannot play them. Use a player like VLC.";
 "PHOTOS_CODEC_NOTE" = "Due to the codecs that Apple supports, only H.264 video and AAC audio can be downloaded. If you want better quality or more efficient codecs, you have to download the video to files and then open it in a player like VLC.";
 "VIDEO_CODEC" = "Video codec";

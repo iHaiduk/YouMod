@@ -1,4 +1,5 @@
 #import "Headers.h"
+#import <VideoToolbox/VideoToolbox.h>
 #import <objc/message.h>
 #import <os/log.h>
 #import <dlfcn.h>
@@ -137,8 +138,19 @@ BOOL YMFFmpegConvertStartupVideo(NSURL *inputURL, NSURL *outputURL, NSString **f
 
 static BOOL YMFFmpegOutputPlayable(NSURL *url) {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    return [asset tracksWithMediaType:AVMediaTypeVideo].count > 0
-        || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+    NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+    if (videoTracks.count == 0) {
+        return [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+    }
+    // Stream-copy "success" with AV1/VP9 on a chip without hardware decode is
+    // a black screen, not playback: reject so the ladder re-encodes.
+    for (AVAssetTrack *track in videoTracks) {
+        for (id desc in track.formatDescriptions) {
+            FourCharCode codec = CMFormatDescriptionGetMediaSubType((__bridge CMFormatDescriptionRef)desc);
+            if ((codec == 'av01' || codec == 'vp09') && !VTIsHardwareDecodeSupported(codec)) return NO;
+        }
+    }
+    return YES;
 }
 
 BOOL YMFFmpegConvertForPlayback(NSURL *inputURL, NSURL *outputURL, NSString **failureOut) {
@@ -147,14 +159,40 @@ BOOL YMFFmpegConvertForPlayback(NSURL *inputURL, NSURL *outputURL, NSString **fa
         return NO;
     }
     BOOL audioOnly = [outputURL.pathExtension.lowercaseString isEqualToString:@"m4a"];
-    // Fast path first: copy the video stream into MP4 (VP9/AV1 play on modern
-    // devices), re-encode only audio to AAC. If AVPlayer still exposes no
-    // tracks, fall back to hardware H.264, then to native mpeg4.
+    // Probe once: HDR transfer + height drive the re-encode fallback so an
+    // AV1/VP9 HDR download keeps HDR and a sane bitrate on chips that cannot
+    // decode it directly, instead of flattening to 8M SDR H.264.
+    BOOL isHDR = NO;
+    NSString *transfer = nil;
+    double height = 0;
+    if (!audioOnly) {
+        for (NSDictionary *stream in YMFFmpegProbe(inputURL)[@"streams"]) {
+            if (![stream[@"codec_type"] isEqualToString:@"video"]) continue;
+            transfer = stream[@"color_transfer"];
+            isHDR = [transfer isEqualToString:@"smpte2084"] || [transfer isEqualToString:@"arib-std-b67"];
+            height = MAX([stream[@"height"] doubleValue], [stream[@"width"] doubleValue] * 9.0 / 16.0);
+            break;
+        }
+    }
+    NSString *bitrate = height > 1440 ? @"24M" : (height > 1080 ? @"16M" : (height > 720 ? @"10M" : @"6M"));
+    NSMutableArray<NSString *> *hevc = [@[@"-map", @"0:v:0", @"-map", @"0:a:0?",
+        @"-c:v", @"hevc_videotoolbox", @"-profile:v", @"main10", @"-pix_fmt", @"p010le",
+        @"-b:v", bitrate, @"-tag:v", @"hvc1", @"-c:a", @"aac", @"-b:a", @"192k"] mutableCopy];
+    if (isHDR) {
+        [hevc addObjectsFromArray:@[@"-color_primaries", @"bt2020",
+                                     @"-color_trc", transfer ?: @"smpte2084",
+                                     @"-colorspace", @"bt2020nc"]];
+    }
+    // Fast path first: copy the video stream into MP4 (VP9/AV1 play directly
+    // where hardware decode exists, HDR metadata copied with the stream),
+    // re-encode only audio to AAC. Then HEVC Main10 (HDR preserved), then
+    // hardware H.264, then native mpeg4 as the last resort.
     NSArray<NSArray<NSString *> *> *attempts = audioOnly ? @[
         @[@"-vn", @"-c:a", @"aac", @"-b:a", @"192k"],
     ] : @[
         @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"copy", @"-c:a", @"aac", @"-b:a", @"192k"],
-        @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"h264_videotoolbox", @"-b:v", @"8M", @"-c:a", @"aac", @"-b:a", @"192k"],
+        hevc,
+        @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"h264_videotoolbox", @"-b:v", bitrate, @"-c:a", @"aac", @"-b:a", @"192k"],
         @[@"-map", @"0:v:0", @"-map", @"0:a:0?", @"-c:v", @"mpeg4", @"-q:v", @"3", @"-c:a", @"aac", @"-b:a", @"192k"],
     ];
     NSString *lastFailure = nil;

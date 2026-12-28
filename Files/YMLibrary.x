@@ -1,5 +1,6 @@
 #import "Headers.h"
 #import <UserNotifications/UserNotifications.h>
+#import <VideoToolbox/VideoToolbox.h>
 
 // Dual captions in downloaded files: sidecar discovery/lifecycle lives in
 // YMDownload.x, the VTT parser + overlay rows in DualCaptions.x (cues are
@@ -781,6 +782,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 @property (nonatomic, weak) AVPlayerItem *observedItem; // the item we added KVO/notification observers to
 @property (nonatomic, copy) NSDictionary *savedNowPlayingInfo; // YouTube's, restored on teardown
 @property (nonatomic, strong) YMLibraryRow *currentRow;
+@property (nonatomic, strong) NSURL *currentPlayableURL;
+@property (nonatomic, strong) NSMutableSet<NSString *> *conversionFallbackPaths;
 @property (nonatomic, assign) BOOL shuffle;
 @property (nonatomic, assign) YMLibraryRepeatMode repeatMode;
 @property (nonatomic, assign) float playbackRate;
@@ -861,6 +864,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         _sidecarOverlayEnabled = YES;
         _remoteTargets = [NSMutableArray array];
         _savedCommandStates = [NSMutableArray array];
+        _conversionFallbackPaths = [NSMutableSet set];
     }
     return self;
 }
@@ -871,8 +875,23 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
     // The deprecated isPlayable flag reports NO for playable m4a audio, so decide from the
     // tracks the asset exposes: m4a/AAC has an audio track, mka/mkv containers expose none.
-    return [asset tracksWithMediaType:AVMediaTypeVideo].count > 0
-        || [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+    NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+    if (videoTracks.count == 0) {
+        return [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
+    }
+    // A track existing is not enough: an AV1/VP9 MP4 on a chip without hardware
+    // decode exposes a track, then fails or shows black. Route those to the
+    // conversion cache instead. HDR metadata rides along in direct playback.
+    for (AVAssetTrack *track in videoTracks) {
+        for (id desc in track.formatDescriptions) {
+            CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)desc;
+            FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+            if ((codec == 'av01' || codec == 'vp09') && !VTIsHardwareDecodeSupported(codec)) {
+                return NO;
+            }
+        }
+    }
+    return YES;
 }
 
 // Cached conversion, keyed by name+size+mtime so a re-download reconverts.
@@ -894,6 +913,13 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
 
 + (NSURL *)readyPlayableURLForRow:(YMLibraryRow *)row {
     NSURL *fileURL = [NSURL fileURLWithPath:row.path];
+    // A file whose direct playback already failed this session goes straight
+    // to its conversion cache on re-entry instead of failing again.
+    if ([[YMLibraryPlayerController sharedController].conversionFallbackPaths containsObject:row.path]) {
+        NSURL *cached = [self convertedCacheURLForRow:row];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cached.path]
+            && [self assetIsPlayable:cached]) return cached;
+    }
     if ([self assetIsPlayable:fileURL]) return fileURL;
     NSURL *convertedURL = [self convertedCacheURLForRow:row];
     if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]) {
@@ -907,6 +933,14 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     NSURL *fileURL = [NSURL fileURLWithPath:row.path];
     NSURL *convertedURL = [self convertedCacheURLForRow:row];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // Reuse a playable cache from an earlier session instead of re-encoding.
+        if ([[NSFileManager defaultManager] fileExistsAtPath:convertedURL.path]
+            && [YMLibraryPlayerController assetIsPlayable:convertedURL]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(convertedURL, nil);
+            });
+            return;
+        }
         NSString *failure = nil;
         BOOL ok = YMFFmpegConvertForPlayback(fileURL, convertedURL, &failure);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1231,6 +1265,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     }
     self.index = index;
     self.currentRow = row;
+    self.currentPlayableURL = playableURL;
     NSInteger position = [self.order indexOfObject:@(index)];
     if (position != NSNotFound) self.orderPosition = position;
     self.convertingView.hidden = YES;
@@ -1635,6 +1670,7 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
         }
         [self refreshSidecarCaptions];
         [self updateNowPlaying];
+        [self pokeOverlay]; // play starts the hide timer, pause keeps controls
     } else if (context == kYMLibraryTimeControlContext) {
         if (!self.active) return;
         if (self.player.timeControlStatus == AVPlayerTimeControlStatusPaused) [self saveCurrentPosition];
@@ -1650,7 +1686,34 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             [self updateNowPlaying];
         } else if (item.status == AVPlayerItemStatusFailed && self.active) {
             NSLog(@"[YouMod][LibraryPlayer] item failed: %@", item.error);
-            [self presentConversionFailure:item.error.localizedDescription row:self.currentRow];
+            // Direct playback failed (unsupported codec/profile on this chip):
+            // fall back to the conversion cache once per file instead of a
+            // dead-end alert. Resume position, queue, rate and captions are
+            // reapplied by loadItemAtIndex, so nothing else changes.
+            YMLibraryRow *row = self.currentRow;
+            NSURL *cacheURL = row ? [YMLibraryPlayerController convertedCacheURLForRow:row] : nil;
+            BOOL alreadyConverted = cacheURL && [self.currentPlayableURL.path isEqualToString:cacheURL.path];
+            if (row && !alreadyConverted && ![self.conversionFallbackPaths containsObject:row.path]) {
+                [self.conversionFallbackPaths addObject:row.path];
+                NSInteger index = self.index;
+                NSUInteger generation = ++self.generation;
+                self.pendingIndex = index;
+                self.convertingView.hidden = NO;
+                __weak typeof(self) weakSelf = self;
+                [YMLibraryPlayerController convertRow:row completion:^(NSURL *convertedURL, NSString *failure) {
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (!strongSelf || !strongSelf.active || strongSelf.generation != generation) return;
+                    strongSelf.convertingView.hidden = YES;
+                    strongSelf.pendingIndex = -1;
+                    if (convertedURL) {
+                        [strongSelf loadItemAtIndex:index playableURL:convertedURL autoplay:YES];
+                    } else {
+                        [strongSelf presentConversionFailure:failure row:row];
+                    }
+                }];
+            } else {
+                [self presentConversionFailure:item.error.localizedDescription row:row];
+            }
         }
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
@@ -1949,13 +2012,27 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     return YES;
 }
 
-// Overlay dims after a few idle seconds so it does not sit on the video; any tap restores it.
+// Controls auto-hide fully after 3 idle seconds while playing so nothing
+// sits on the video; any tap brings them back and restarts the timer. On
+// pause they stay visible. Caption rows are separate views, untouched.
 - (void)pokeOverlay {
     self.overlayBar.alpha = 1.0;
+    self.overlayBar.userInteractionEnabled = YES;
+    self.overlayBar.accessibilityElementsHidden = NO;
     [self.overlayFadeTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.overlayFadeTimer = [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:NO block:^(__unused NSTimer *timer) {
-        [UIView animateWithDuration:0.4 animations:^{ weakSelf.overlayBar.alpha = 0.35; }];
+    self.overlayFadeTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(__unused NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.active) return;
+        if (![strongSelf isPlaying]) return; // paused: controls stay
+        [UIView animateWithDuration:0.35 animations:^{
+            strongSelf.overlayBar.alpha = 0.0;
+        } completion:^(__unused BOOL finished) {
+            if (strongSelf.overlayBar.alpha == 0.0) {
+                strongSelf.overlayBar.userInteractionEnabled = NO;
+                strongSelf.overlayBar.accessibilityElementsHidden = YES;
+            }
+        }];
     }];
 }
 

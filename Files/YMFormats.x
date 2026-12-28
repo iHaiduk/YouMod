@@ -1,5 +1,7 @@
 #import "Headers.h"
+#import <VideoToolbox/VideoToolbox.h>
 #import <stdarg.h>
+#import <dlfcn.h>
 
 // Debug file log and xtags parsing helpers.
 @implementation YMFormatsHelpers
@@ -402,8 +404,32 @@ BOOL YMCodecIsApplePlayable(NSString *codec, BOOL isVideo) {
     return [codec isEqualToString:@"avc1"] || [codec isEqualToString:@"hvc1"] || [codec isEqualToString:@"hev1"];
 }
 
+// Direct in-app playback: AV1/VP9 count only where the chip decodes them in
+// hardware (AV1: A17 Pro/M3 and later; VP9 where iOS exposes it). Photos
+// compatibility stays on YMCodecIsApplePlayable above.
+BOOL YMCodecIsDirectlyPlayable(NSString *codec, BOOL isVideo) {
+    if (YMCodecIsApplePlayable(codec, isVideo)) return YES;
+    if (!isVideo) return NO;
+    if ([codec isEqualToString:@"av01"]) return VTIsHardwareDecodeSupported('av01');
+    if ([codec isEqualToString:@"vp09"] || [codec isEqualToString:@"vp9"]) {
+        // VP9 is a supplemental decoder on iOS: register it where the OS
+        // offers registration (26.2+), otherwise VT may report NO on chips
+        // that decode VP9 in hardware and we safely stay on conversion.
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            void (*registerDecoder)(CMVideoCodecType) =
+                (void (*)(CMVideoCodecType))dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable");
+            if (registerDecoder) registerDecoder('vp09');
+        });
+        return VTIsHardwareDecodeSupported('vp09');
+    }
+    return NO;
+}
+
 NSString *YMContainerExtensionFor(YMFormat *video, YMFormat *audio) {
-    BOOL videoOK = video ? YMCodecIsApplePlayable(video.codec, YES) : YES;
+    // AV1/VP9 + AAC mux straight to MP4 on hardware that decodes them, so the
+    // library player opens the download directly with HDR intact.
+    BOOL videoOK = video ? YMCodecIsDirectlyPlayable(video.codec, YES) : YES;
     BOOL audioOK = audio ? YMCodecIsApplePlayable(audio.codec, NO) : YES;
     if (video) return (videoOK && audioOK) ? @"mp4" : @"mkv";
     return (videoOK && audioOK) ? @"m4a" : @"mka";

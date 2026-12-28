@@ -994,6 +994,7 @@ extern NSString *YMCodecDisplayName(NSString *codec);
 extern NSString *YMCodecQualifier(NSString *codec);
 extern NSString *YMCodecFriendlyName(NSString *codec);
 extern BOOL YMCodecIsApplePlayable(NSString *codec, BOOL isVideo);
+extern BOOL YMCodecIsDirectlyPlayable(NSString *codec, BOOL isVideo);
 extern BOOL YMFormatsArePhotosCompatible(YMFormat *video, YMFormat *audio);
 extern NSString *YMContainerExtensionFor(YMFormat *video, YMFormat *audio);
 extern NSArray<YMFormat *> *YMPhotosCompatibleFormats(NSArray<YMFormat *> *formats);

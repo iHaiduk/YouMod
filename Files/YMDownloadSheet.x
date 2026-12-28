@@ -298,7 +298,7 @@ typedef NS_ENUM(NSInteger, YMDownloadSheetSection) {
 - (NSString *)filesHint {
     NSString *tab = self.isAudioOnly ? nil : self.selectedTab;
     NSString *audioCodec = self.selectedAudioCodec;
-    BOOL videoOK = YMCodecIsApplePlayable(tab, YES);
+    BOOL videoOK = YMCodecIsDirectlyPlayable(tab, YES);
     if (tab.length == 0) {
         if (audioCodec.length > 0 && !YMCodecIsApplePlayable(audioCodec, NO)) {
             return [NSString stringWithFormat:LOC(@"FILES_HINT_AUDIO"), YMCodecDisplayName(audioCodec)];
@@ -316,7 +316,12 @@ typedef NS_ENUM(NSInteger, YMDownloadSheetSection) {
         return [NSString stringWithFormat:LOC(@"FILES_HINT_BOTH"),
                 YMCodecDisplayName(tab), YMCodecDisplayName(audioCodec)];
     }
-    if (videoOK && audioOK) return LOC(@"FILES_HINT_COMPATIBLE");
+    if (videoOK && audioOK) {
+        BOOL modernCodec = [tab isEqualToString:@"av01"] || [tab isEqualToString:@"vp09"] || [tab isEqualToString:@"vp9"];
+        return modernCodec
+            ? [NSString stringWithFormat:LOC(@"FILES_HINT_DIRECT"), YMCodecDisplayName(tab)]
+            : LOC(@"FILES_HINT_COMPATIBLE");
+    }
     if (videoOK) {
         return [NSString stringWithFormat:LOC(@"FILES_HINT_AUDIO"), YMCodecDisplayName(audioCodec)];
     }

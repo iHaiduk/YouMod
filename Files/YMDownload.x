@@ -615,7 +615,7 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
         }
     }
     NSString *ext = video
-        ? ((YMCodecIsApplePlayable(video.codec, YES) && audioOK) ? @"mp4" : @"mkv")
+        ? ((YMCodecIsDirectlyPlayable(video.codec, YES) && audioOK) ? @"mp4" : @"mkv")
         : (audioOK ? @"m4a" : @"mka");
     __block NSURL *output = nil;
     unsigned long long totalBytes = 0;
