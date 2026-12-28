@@ -503,7 +503,7 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
                   preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     for (NSDictionary *track in self.sidecarTracks) {
-        NSString *lang = track[@"name"].length ? track[@"name"] : track[@"lang"];
+        NSString *lang = ((NSString *)track[@"name"]).length ? track[@"name"] : track[@"lang"];
         [alert addAction:[UIAlertAction
             actionWithTitle:[NSString stringWithFormat:@"%@: %@",
                 LOC(@"VLC_ORIGINAL_ROW"), lang]
