@@ -22,8 +22,13 @@ static NSArray <MLFormat *> *filteredFormats(NSArray <MLFormat *> *formats) {
 %end
 
 %hook AVPlayer
-+ (BOOL)eligibleForHDRPlayback { return NO; }
-+ (NSInteger)availableHDRModes { return 0; }
+// The toggle is for YouTube playback; downloaded files keep real HDR.
++ (BOOL)eligibleForHDRPlayback {
+    return YouModLibraryPlayerRemoteActive() ? %orig : NO;
+}
++ (NSInteger)availableHDRModes {
+    return YouModLibraryPlayerRemoteActive() ? %orig : 0;
+}
 %end
 
 %ctor {

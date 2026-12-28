@@ -400,7 +400,10 @@ NSString *YMCodecFriendlyName(NSString *codec) {
 
 BOOL YMCodecIsApplePlayable(NSString *codec, BOOL isVideo) {
     if (codec.length == 0) return NO;
-    if (!isVideo) return [codec isEqualToString:@"mp4a"];
+    // AAC plus Dolby AC-3/E-AC-3: AVPlayer decodes these natively
+    // (multichannel/spatial), so they belong in MP4, not MKV/VLC.
+    if (!isVideo) return [codec isEqualToString:@"mp4a"] ||
+        [codec isEqualToString:@"ac-3"] || [codec isEqualToString:@"ec-3"];
     return [codec isEqualToString:@"avc1"] || [codec isEqualToString:@"hvc1"] || [codec isEqualToString:@"hev1"];
 }
 

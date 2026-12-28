@@ -898,6 +898,22 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             }
         }
     }
+    // Same for audio: an MP4 with TrueHD/DTS/Opus exposes tracks but
+    // AVPlayer plays it silent. Route those to VLC, which decodes them.
+    // AAC/ALAC/FLAC and Dolby AC-3/E-AC-3 (incl. Atmos JOC) stay native.
+    for (AVAssetTrack *track in [asset tracksWithMediaType:AVMediaTypeAudio]) {
+        BOOL native = NO;
+        for (id desc in track.formatDescriptions) {
+            CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)desc;
+            FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+            if (codec == 'mp4a' || codec == 'ac-3' || codec == 'ec-3' ||
+                codec == 'alac' || codec == 'fLaC' || codec == 'sowt' || codec == 'twos') {
+                native = YES;
+                break;
+            }
+        }
+        if (!native) return NO;
+    }
     return YES;
 }
 

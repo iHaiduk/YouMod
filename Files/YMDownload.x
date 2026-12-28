@@ -617,10 +617,14 @@ void YouModHandlePostDownloadImage(UIImage *image, UIViewController *presenter) 
     // Maximum quality keeps the original codecs in MKV/MKA (stream copy,
     // played in-app by MobileVLCKit); only the compatible MP4 option muxes
     // into MP4/M4A. Photos always needs the compatible container.
+    // Exception: HDR that AVPlayer can decode in hardware goes to MP4 even
+    // in maximum mode (same codecs, stream copy) — libVLC on iOS only
+    // tone-maps HDR to SDR, AVPlayer gives real EDR HDR.
     BOOL maximumMode = INTFORVAL(DownloadFormatMode) == 1 &&
         destination != YMDownloadDestinationPhotos;
+    BOOL hdrDirect = video.isHDR && YMCodecIsDirectlyPlayable(video.codec, YES) && audioOK;
     NSString *ext = video
-        ? ((!maximumMode && YMCodecIsDirectlyPlayable(video.codec, YES) && audioOK) ? @"mp4" : @"mkv")
+        ? (((!maximumMode || hdrDirect) && YMCodecIsDirectlyPlayable(video.codec, YES) && audioOK) ? @"mp4" : @"mkv")
         : ((!maximumMode && audioOK) ? @"m4a" : @"mka");
     __block NSURL *output = nil;
     unsigned long long totalBytes = 0;

@@ -11,11 +11,7 @@
 // for system volume, UIScreen brightness), packaged as a small
 // controller both library players install on their root view.
 
-@interface YMAdjustGestureController : NSObject <UIGestureRecognizerDelegate>
-+ (void)installOnView:(UIView *)view;
-@end
-
-@interface YMAdjustGestureController ()
+@interface YMAdjustGestureController () <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIView *hostView;
 @property (nonatomic, strong) UIView *indicatorView;
 @property (nonatomic, strong) UIImageView *indicatorIcon;
@@ -70,6 +66,14 @@ static const void *kYMAdjustGestureControllerKey = &kYMAdjustGestureControllerKe
     UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
     CGPoint velocity = [pan velocityInView:self.hostView];
     return fabs(velocity.y) > fabs(velocity.x);
+}
+
+// Recognize alongside the system player's own gestures (swipe-down
+// dismiss, double-tap seek) instead of starving them: our pan only
+// begins on vertical-dominant movement, taps fail on movement anyway.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
