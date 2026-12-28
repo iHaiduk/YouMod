@@ -114,8 +114,8 @@ BOOL YMVLCSeekByInterval(CGFloat delta) {
     self.originalCaptionLabel.userInteractionEnabled = NO;
     self.translationCaptionLabel.userInteractionEnabled = NO;
     gYMVLCActivePlayer = self;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
-                                            mode:AVAudioSessionModeMoviePlayback error:nil];
+    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [[AVAudioSession sharedInstance] setMode:AVAudioSessionModeMoviePlayback error:nil];
     [[AVAudioSession sharedInstance] setActive:YES error:nil];
 
     self.player = [[gVLCMediaPlayerClass alloc] init];
