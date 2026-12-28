@@ -883,9 +883,8 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
     // The deprecated isPlayable flag reports NO for playable m4a audio, so decide from the
     // tracks the asset exposes: m4a/AAC has an audio track, mka/mkv containers expose none.
     NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    if (videoTracks.count == 0) {
-        return [asset tracksWithMediaType:AVMediaTypeAudio].count > 0;
-    }
+    NSArray<AVAssetTrack *> *audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    if (videoTracks.count == 0 && audioTracks.count == 0) return NO;
     // A track existing is not enough: an AV1/VP9 MP4 on a chip without hardware
     // decode exposes a track, then fails or shows black. Route those to the
     // conversion cache instead. HDR metadata rides along in direct playback.
@@ -898,23 +897,25 @@ static NSString * const kYMLibraryPlaybackRateDefaultsKey = @"YouModLibraryPlayb
             }
         }
     }
-    // Same for audio: an MP4 with TrueHD/DTS/Opus exposes tracks but
-    // AVPlayer plays it silent. Route those to VLC, which decodes them.
-    // AAC/ALAC/FLAC and Dolby AC-3/E-AC-3 (incl. Atmos JOC) stay native.
-    for (AVAssetTrack *track in [asset tracksWithMediaType:AVMediaTypeAudio]) {
-        BOOL native = NO;
+    // Same for audio: an MP4 whose audio is only TrueHD/DTS/Opus exposes
+    // tracks but AVPlayer plays it silent. Route those to VLC, which
+    // decodes them. AAC/ALAC/FLAC/MP3/PCM and Dolby AC-3/E-AC-3 (incl.
+    // Atmos JOC) stay native; one native track is enough, a secondary
+    // non-native dub does not exile the whole file from AVPlayer.
+    if (audioTracks.count == 0) return YES;
+    for (AVAssetTrack *track in audioTracks) {
         for (id desc in track.formatDescriptions) {
             CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)desc;
             FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
             if (codec == 'mp4a' || codec == 'ac-3' || codec == 'ec-3' ||
-                codec == 'alac' || codec == 'fLaC' || codec == 'sowt' || codec == 'twos') {
-                native = YES;
-                break;
+                codec == 'alac' || codec == 'fLaC' || codec == 'sowt' || codec == 'twos' ||
+                codec == '.mp3' || codec == 'samr' || codec == 'lpcm' ||
+                codec == 'in24' || codec == 'fl32') {
+                return YES;
             }
         }
-        if (!native) return NO;
     }
-    return YES;
+    return NO;
 }
 
 // Cached conversion, keyed by name+size+mtime so a re-download reconverts.
